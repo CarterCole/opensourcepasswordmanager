@@ -42,12 +42,6 @@ These are documented so operators can make informed decisions:
 - **Rate limiting is per-instance and in-memory.** The built-in auth throttle
   does not coordinate across replicas; for multi-instance deployments add a
   shared limiter or a WAF / reverse proxy.
-- **Namespace administration is not policy-gated.** Any token with at least one
-  policy, however narrow, can list, create and delete (empty) namespaces under
-  `sys/namespaces`.
-- **`delete` can purge.** `DELETE /v1/{mount}/metadata/{path}` permanently removes
-  every version and needs only `delete`, so `developer` and `delete` rules can
-  destroy data this way.
 - **API key `scopes` are not enforced.** Only the key's role grants access.
 - **Sessions are not revocable.** Roles are read at sign-in and carried in the JWT,
   so removing a role or deactivating a user takes effect when the session expires.
@@ -57,7 +51,7 @@ These are documented so operators can make informed decisions:
 ## Recently hardened
 
 - **Token policies are enforced on every secrets API.** Earlier releases (up to
-  0.2.3) let the AWS, GCP, Azure, Bitwarden and Cloudflare APIs read, write and
+  0.2.4) let the AWS, GCP, Azure, Bitwarden and Cloudflare APIs read, write and
   delete any secret with any valid API key or token of the organization, whatever
   its role or policies. Each operation now needs the same capability on the same
   `secret/<path>` as the Vault API (see "Access policies" in the README), tokens
@@ -71,6 +65,13 @@ These are documented so operators can make informed decisions:
   could request a child holding `default`; it now gets `deny`.
 - A Cloudflare store listing no longer includes secrets of other stores whose
   names start with the same characters.
+- **Namespace administration needs owner or admin.** Any token, however narrow,
+  could create and delete namespaces. Listing and reading them now needs read
+  access to everything (`reader`, `developer` or higher).
+- **Permanent deletion needs `destroy`.** `DELETE /v1/{mount}/metadata/{path}`
+  removes every version but needed only `delete`, so `developer` could destroy.
+- **`HEAD` is checked like `GET`.** It skipped the policy check, so any token
+  could learn which secrets exist.
 - **WebAuthn / passkey authentication** (via `webauthn-rs`): registration for
   signed-in users and passwordless passkey login. Opt-in — enabled only when
   `SECRETD_RP_ID` and `SECRETD_RP_ORIGIN` are configured; disabled (501)

@@ -175,6 +175,11 @@ A user or API key with **no role** can reach no secrets (a user created on first
 OpenID Connect login starts this way). Give an API key a `role` when you create it; give
 a user one with `PUT /api/v1/users/{id}/roles/{role}`, then have them sign in again.
 
+On the Vault API, permanently deleting a secret and all its versions
+(`vault kv metadata delete`) needs `destroy`; an ordinary delete is recoverable and needs
+`delete`. Creating and deleting namespaces needs `owner` or `admin`; listing and reading
+them needs `reader`, `developer` or higher (path rules do not grant it).
+
 `auth/token/create` never widens access: a token that is not `owner` or `admin` can hand
 on only policies it holds. Asking for anything else yields `default` if the parent can
 already read everything, and `deny` otherwise.

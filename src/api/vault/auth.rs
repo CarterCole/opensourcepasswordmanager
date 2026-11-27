@@ -218,12 +218,13 @@ pub async fn cookie_logout(headers: HeaderMap) -> Response {
 // ── Policy enforcement ────────────────────────────────────────────────────────
 
 /// Middleware (runs after auth + namespace resolution): enforce the token's
-/// policies for the KV operation implied by the method and path. A token with no
-/// policies is refused everywhere. `sys/*` and `auth/*` routes are otherwise not
-/// path-gated, and `token/create` separately restricts delegated policies to a
-/// subset.
+/// policies for the operation implied by the method and path. A token with no
+/// policies is refused everywhere. Changing namespaces needs owner/admin, and
+/// seeing them needs read access to everything. Other `sys/*` and `auth/*`
+/// routes are not gated, and `token/create` separately restricts delegated
+/// policies to a subset.
 pub async fn enforce_policy(req: Request, next: Next) -> Response {
-    use crate::auth::policy::{allows, Capability};
+    use crate::auth::policy::{allows, covers_default, is_root, Capability};
 
     let Some(claims) = req.extensions().get::<VaultClaims>().cloned() else {
         return crate::api::vault::error::VaultError::resp(StatusCode::FORBIDDEN, "invalid token");
@@ -235,7 +236,11 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
         );
     }
 
-    let method = req.method().as_str().to_string();
+    // The router answers HEAD with the GET handler, so it is gated as one.
+    let method = match req.method().as_str() {
+        "HEAD" => "GET".to_string(),
+        m => m.to_string(),
+    };
     let path = req.uri().path().to_string();
     let is_list = req
         .uri()
@@ -244,7 +249,19 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
         .unwrap_or(false);
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
-    if segs.len() >= 2 {
+    if segs.starts_with(&["sys", "namespaces"]) {
+        let allowed = if method == "GET" {
+            covers_default(&claims.policies)
+        } else {
+            is_root(&claims.policies)
+        };
+        if !allowed {
+            return crate::api::vault::error::VaultError::resp(
+                StatusCode::FORBIDDEN,
+                "permission denied: token policy does not allow this operation",
+            );
+        }
+    } else if segs.len() >= 2 {
         let mount = segs[0];
         let op = segs[1];
         let rest = segs.get(2..).map(|s| s.join("/")).unwrap_or_default();
@@ -265,7 +282,8 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
                 }
             }
             ("metadata", "POST") | ("metadata", "PUT") => Some(Capability::Read),
-            ("metadata", "DELETE") => Some(Capability::Delete),
+            // Purges every version, so it is a destroy, not a delete.
+            ("metadata", "DELETE") => Some(Capability::Destroy),
             _ => None, // sys/*, auth/*, unknown → no path gate
         };
 
