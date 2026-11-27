@@ -6,7 +6,9 @@
 //!
 //! The provider has already authenticated the user (for Kith: a passkey, with an
 //! `acr` saying how strong), so there is no second TOTP prompt here. An account
-//! whose TOTP is enabled can still demand it on the password route.
+//! whose TOTP is enabled can still demand it on the password route. How strong the
+//! provider's login must be is `acr_values`, and the callback refuses an ID token
+//! whose `acr` falls short of it.
 use axum::{
     extract::{Path, Query, State},
     http::{
@@ -128,6 +130,18 @@ pub async fn callback(
             return fail("failed", secure);
         }
     };
+
+    // The provider was asked for a minimum assurance level, but the request went
+    // through the browser: only the signed `acr` says what the login really was.
+    if !p.acr_ok(&identity) {
+        tracing::info!(
+            "oidc[{id}]: {} refused: acr {:?} does not meet the required {:?}",
+            identity.subject,
+            identity.acr,
+            p.config().acr_values
+        );
+        return fail("weak_login", secure);
+    }
 
     // With a role map, membership at the provider is checked on every login.
     let role_map = &p.config().role_map;

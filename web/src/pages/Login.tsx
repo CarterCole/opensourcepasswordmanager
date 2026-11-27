@@ -7,6 +7,7 @@ import { cookieLogin, confirmSession, listRedirectProviders, type RedirectProvid
 const OIDC_ERRORS: Record<string, string> = {
   denied: 'Sign-in was denied.',
   not_member: 'Your account does not have a role that grants access here.',
+  weak_login: 'That sign-in was not strong enough for this server. Sign in again with a passkey or a second factor.',
   no_account: 'No account here matches that identity. Ask an administrator to invite you.',
   unverified_email: 'Your provider has not verified your email address, so it cannot be matched to an account.',
   expired: 'That sign-in expired or was started in another browser. Try again.',

@@ -673,3 +673,61 @@ async fn child_token_cannot_escalate_policies() {
         .unwrap();
     assert_eq!(common::call(app, w).await.0, StatusCode::FORBIDDEN);
 }
+
+// ── created tokens cannot outlive their parent ────────────────────────────────
+
+#[tokio::test]
+async fn created_token_lifetime_is_capped() {
+    use opensourcepasswordmanager::auth::SessionService;
+    let app = app();
+    let sessions = SessionService::from_secret("test-jwt-secret");
+    let create = |token: String, ttl: &str| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/auth/token/create")
+            .header("X-Vault-Token", token)
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({"policies": ["reader"], "ttl": ttl})).unwrap(),
+            ))
+            .unwrap()
+    };
+
+    // A session with ten minutes left asks for a ten-year token.
+    let org = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let parent = sessions
+        .issue(
+            uuid::Uuid::new_v4(),
+            org,
+            "ada@example.com",
+            vec!["reader".into()],
+            true,
+            600,
+        )
+        .unwrap();
+    let parent_exp = sessions.validate(&parent).unwrap().exp;
+    let (s, body) = common::call(app.clone(), create(parent.clone(), "315360000s")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let child = sessions
+        .validate(body["auth"]["client_token"].as_str().unwrap())
+        .unwrap();
+    assert!(child.exp <= parent_exp, "{} > {parent_exp}", child.exp);
+    assert!(body["auth"]["lease_duration"].as_i64().unwrap() <= 600);
+    assert_ne!(body["auth"]["client_token"], json!(parent));
+
+    // A shorter request is honoured as asked.
+    let (_s, body) = common::call(app.clone(), create(parent, "60")).await;
+    assert_eq!(body["auth"]["lease_duration"], 60);
+
+    // The root token does not expire, so its tokens get the 32-day maximum instead,
+    // and an absurd lifetime is clamped rather than overflowing.
+    for ttl in ["315360000", "9223372036854775807"] {
+        let (s, body) = common::call(app.clone(), create("test-token".into(), ttl)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(body["auth"]["lease_duration"], 32 * 86400);
+        let child = sessions
+            .validate(body["auth"]["client_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(child.exp - child.iat, 32 * 86400);
+    }
+}

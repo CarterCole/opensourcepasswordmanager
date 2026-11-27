@@ -25,6 +25,9 @@ pub struct VaultClaims {
     pub namespace: String,
     /// Policies this token carries, used for per-path capability checks.
     pub policies: Vec<String>,
+    /// When this credential stops working by itself (Unix seconds); `None` = never.
+    /// A token created from it may not outlive it.
+    pub expires_at: Option<i64>,
 }
 
 /// Shared state available to vault handlers
@@ -91,12 +94,20 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 token_ns: String::new(),
                 namespace: String::new(),
                 policies: vec!["root".to_string()],
+                expires_at: None,
             });
         }
     }
     // JWT child token (issued by /auth/token/create or human login) — the token's
     // roles/policies claim governs what it can do. No roles means no access.
     if let Ok(jwt) = state.sessions.validate(token) {
+        // A deactivated user's sessions, and tokens made by them or by a revoked API
+        // key, stop working at once rather than when they expire.
+        if let Some(ref pool) = state.pg_pool {
+            if !crate::auth::session::subject_is_live(pool, &jwt.sub).await {
+                return None;
+            }
+        }
         if let Ok(org_id) = Uuid::parse_str(&jwt.org) {
             return Some(VaultClaims {
                 token: token.to_string(),
@@ -106,6 +117,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 token_ns: jwt.ns.clone(),
                 namespace: String::new(),
                 policies: jwt.roles,
+                expires_at: i64::try_from(jwt.exp).ok(),
             });
         }
     }
@@ -121,6 +133,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 token_ns: String::new(),
                 namespace: String::new(),
                 policies,
+                expires_at: resolved.expires_at.map(|t| t.timestamp()),
             });
         }
     }

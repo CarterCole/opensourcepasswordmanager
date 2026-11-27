@@ -261,16 +261,42 @@ pub async fn ns_delete(
 
 // ── auth/token/create ────────────────────────────────────────────────────────
 
+/// Lifetime of a created token when the request names none (or one we cannot read).
+const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
+/// Longest lifetime of a created token: 32 days, Vault's default maximum TTL.
+pub const MAX_TOKEN_TTL_SECS: i64 = 32 * 86400;
+
+/// How long a created token lives: what was asked for, but never longer than
+/// [`MAX_TOKEN_TTL_SECS`] and never past the moment its parent expires
+/// (`parent_remaining`, in seconds; `None` for a parent that does not expire).
+/// `None` when the parent has no time left to hand on.
+fn child_ttl(requested: Option<i64>, parent_remaining: Option<i64>) -> Option<i64> {
+    let wanted = requested
+        .filter(|t| *t > 0)
+        .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
+        .min(MAX_TOKEN_TTL_SECS);
+    let ttl = parent_remaining.map_or(wanted, |left| wanted.min(left));
+    (ttl > 0).then_some(ttl)
+}
+
 pub async fn token_create(
     State(state): State<VaultState>,
     Extension(claims): Extension<VaultClaims>,
     Json(req): Json<TokenCreateRequest>,
 ) -> Response {
-    let ttl_seconds: i64 = req
+    // A session that ends in 12 hours must not be able to mint a token that lasts
+    // for years: the child stops when the parent would have.
+    let requested_ttl = req
         .ttl
         .as_deref()
-        .and_then(|s| s.trim_end_matches('s').parse::<i64>().ok())
-        .unwrap_or(3600);
+        .and_then(|s| s.trim_end_matches('s').parse::<i64>().ok());
+    let parent_remaining = claims.expires_at.map(|exp| exp - Utc::now().timestamp());
+    let Some(ttl_seconds) = child_ttl(requested_ttl, parent_remaining) else {
+        return VaultError::resp(
+            StatusCode::FORBIDDEN,
+            "permission denied: token has expired",
+        );
+    };
 
     let requested = if req.policies.is_empty() {
         vec!["default".to_string()]
@@ -298,18 +324,19 @@ pub async fn token_create(
     };
 
     let user_id = claims.user_id.unwrap_or_else(Uuid::new_v4);
-    let child_token = state
-        .sessions
-        .issue_in_namespace(
-            user_id,
-            claims.org_id,
-            "",
-            policies.clone(),
-            true,
-            ttl_seconds,
-            &claims.namespace,
-        )
-        .unwrap_or_else(|_| claims.token.clone());
+    let child_token = match state.sessions.issue_in_namespace(
+        user_id,
+        claims.org_id,
+        "",
+        policies.clone(),
+        true,
+        ttl_seconds,
+        &claims.namespace,
+    ) {
+        Ok(t) => t,
+        // Never fall back to handing out the parent token as its own "child".
+        Err(e) => return VaultError::internal(e.to_string()),
+    };
 
     Json(AuthResponse {
         request_id: Uuid::new_v4().to_string(),
@@ -777,4 +804,31 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::db::DbError>()
         .map(|de| matches!(de, crate::db::DbError::NotFound))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn created_tokens_never_outlive_their_parent_or_the_maximum() {
+        // No parent expiry (dev root token, non-expiring API key): the request, capped.
+        assert_eq!(child_ttl(None, None), Some(DEFAULT_TOKEN_TTL_SECS));
+        assert_eq!(child_ttl(Some(600), None), Some(600));
+        assert_eq!(child_ttl(Some(i64::MAX), None), Some(MAX_TOKEN_TTL_SECS));
+        // Zero and negative lifetimes fall back to the default rather than
+        // producing a token that is already dead.
+        assert_eq!(child_ttl(Some(0), None), Some(DEFAULT_TOKEN_TTL_SECS));
+        assert_eq!(child_ttl(Some(-5), None), Some(DEFAULT_TOKEN_TTL_SECS));
+        // An expiring parent (a session): whatever is asked, not past its end.
+        assert_eq!(
+            child_ttl(Some(315_360_000), Some(12 * 3600)),
+            Some(12 * 3600)
+        );
+        assert_eq!(child_ttl(Some(60), Some(12 * 3600)), Some(60));
+        assert_eq!(child_ttl(None, Some(90)), Some(90));
+        // A parent in its last moments (validation allows a little clock skew).
+        assert_eq!(child_ttl(Some(60), Some(0)), None);
+        assert_eq!(child_ttl(None, Some(-30)), None);
+    }
 }

@@ -49,13 +49,35 @@ These are documented so operators can make informed decisions:
   every version and needs only `delete`, so `developer` and `delete` rules can
   destroy data this way.
 - **API key `scopes` are not enforced.** Only the key's role grants access.
-- **Sessions are not revocable.** Roles are read at sign-in and carried in the JWT,
-  so removing a role or deactivating a user takes effect when the session expires.
+- **Role changes wait for the next sign-in.** Roles are read at sign-in and carried
+  in the JWT, so a role added or removed in the database takes effect when the
+  session expires (7 days; 12 hours when an OpenID Connect role map is used).
+  Deactivating a user or revoking an API key does take effect at once. A single
+  session cannot be revoked by itself, and removing someone at the OpenID Connect
+  provider is only noticed at their next sign-in: deactivate the user here to cut
+  them off sooner. A token created with the dev root token cannot be revoked.
 - **AWS SigV4 signatures are not verified.** The access key id must itself be an API
   key (or the dev token) and works as a bearer credential; use TLS.
 
 ## Recently hardened
 
+- **`acr_values` is enforced on OpenID Connect sign-in.** `SECRETD_KITH_ACR_VALUES`
+  used to be sent to the provider but never checked, so a user who removed it from
+  the sign-in URL could get in with a weaker login (and skip the linked account's
+  TOTP). The ID token's `acr` must now meet it.
+- **Created tokens cannot outlive their parent.** `auth/token/create` accepted any
+  `ttl`, so a 12-hour session could mint a token valid for years. A created token
+  now lasts at most 32 days and never past the end of the session, or the expiry of
+  the API key, that made it. If you minted longer-lived tokens, mint them again
+  from an API key and renew them within 32 days.
+- **Deactivation and key revocation reach existing tokens.** A deactivated user's
+  sessions, and tokens created by them or by a revoked or expired API key
+  (including Bitwarden access tokens), are refused at once instead of at expiry.
+  This costs one database lookup per request made with a session or created token.
+- **TOTP guessing is throttled.** The login throttle was cleared as soon as the
+  password matched, leaving the 6-digit code open to unlimited guessing by anyone
+  holding the password; it is now cleared only when the whole login succeeds.
+  Confirming and disabling TOTP are throttled per user too.
 - **Token policies are enforced on every secrets API.** Earlier releases (up to
   0.2.4) let the AWS, GCP, Azure, Bitwarden and Cloudflare APIs read, write and
   delete any secret with any valid API key or token of the organization, whatever

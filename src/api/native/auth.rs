@@ -57,9 +57,6 @@ pub async fn login(
                 .into_response();
         }
     };
-    // Successful auth — clear the throttle for this identifier.
-    super::ratelimit::reset(&rl_key);
-
     let org_id = user.org_id;
     let user_id = match user.user_id {
         Some(id) => id,
@@ -81,7 +78,10 @@ pub async fn login(
     // Second factor: if the account has TOTP enabled, require a valid TOTP code
     // or a single-use backup code before issuing a session.
     match enforce_totp(&s, user_id, &user.email, &body.credentials).await {
-        TotpOutcome::Ok => {}
+        // The whole login succeeded — clear the throttle for this identifier. Not
+        // before: clearing it once the password matched would leave the second
+        // factor open to unlimited guessing by anyone who has the password.
+        TotpOutcome::Ok => super::ratelimit::reset(&rl_key),
         TotpOutcome::Required => {
             return (StatusCode::UNAUTHORIZED, Json(json!({
                 "error": "totp_required",

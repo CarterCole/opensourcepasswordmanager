@@ -81,7 +81,8 @@ pub struct OidcConfig {
     /// are otherwise invited by an administrator. Needs a verified email.
     #[serde(default)]
     pub auto_provision: bool,
-    /// Sent as `acr_values` (e.g. `urn:kith:acr:aal2` to demand a strong login).
+    /// Sent as `acr_values` (e.g. `urn:kith:acr:aal2` to demand a strong login), and
+    /// enforced: a login whose ID token `acr` does not meet it is refused.
     #[serde(default)]
     pub acr_values: Option<String>,
     /// `(provider role, secretd role)` pairs. When non-empty the provider's `roles`

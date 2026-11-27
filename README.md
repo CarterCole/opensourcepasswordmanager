@@ -123,7 +123,7 @@ export SECRETD_KITH_CLIENT_ID="secretd"
 export SECRETD_RP_ORIGIN="https://secretd.example.com"   # redirect URI = <origin>/api/v1/auth/oidc/kith/callback
 # export SECRETD_KITH_REDIRECT_URI=...         # or give the full URL
 # export SECRETD_KITH_CLIENT_SECRET=...        # only if the client is confidential
-# export SECRETD_KITH_ACR_VALUES=urn:kith:acr:aal2   # demand a strong login
+# export SECRETD_KITH_ACR_VALUES=urn:kith:acr:aal2   # demand a strong login (enforced, see below)
 # export SECRETD_KITH_AUTO_PROVISION=true      # create users on first login (default: off)
 # export SECRETD_KITH_ROLE_MAP=god=owner       # let the hub's roles decide (see below)
 ```
@@ -138,7 +138,15 @@ The login page then shows **Sign in with Kith**. Who gets in:
 - With no matching user, the login is refused, unless `SECRETD_KITH_AUTO_PROVISION` is
   on. Then a user with no roles is created, again only from a verified email, who can
   reach no secrets until given a role.
-- Deactivated users cannot sign in this way.
+- Deactivated users cannot sign in this way, and deactivating a user ends the sessions
+  and tokens they already hold.
+
+With `SECRETD_KITH_ACR_VALUES` set, secretd asks the hub for that assurance level and
+then checks the `acr` in the ID token: a login below it (or with no `acr`) is refused.
+A higher level is accepted, so `urn:kith:acr:aal2` also admits AAL3. Without it, any
+login the hub accepts gets in, including AAL1 ones (a software key, or an upstream
+provider with no second factor). The request alone is not a guarantee, since it passes
+through the browser, so set it here and consider `"min_aal": 2` on the hub's client too.
 
 #### Limit access to your organization
 
@@ -155,7 +163,7 @@ secretd then asks for the `groups` scope and reads the ID token's `roles` claim,
 hub run with `--policy-org` fills from that org's policy. A login needs at least one
 mapped role. Members are created on first login (no email needed: without a verified one
 the account gets a placeholder address), get only the mapped roles, and sign in again
-after 12 hours. Tokens they created with `auth/token/create` keep their own lifetime.
+after 12 hours. Tokens they created with `auth/token/create` end with that session.
 The mapped roles are enforced as described under [Access policies](#access-policies).
 
 The hub has already checked the passkey, so secretd does not ask for TOTP after it. Issuers
@@ -196,6 +204,11 @@ OpenID Connect login starts this way, unless a
 [role map](#limit-access-to-your-organization) is set: then each session gets the mapped
 roles and roles assigned here are ignored. Give an API key a `role` when you create it;
 give a user one with `PUT /api/v1/users/{id}/roles/{role}`, then have them sign in again.
+
+A created token never outlives what made it. Its lifetime is the `ttl` asked for (one
+hour by default), at most 32 days, and never past the end of the session or the expiry
+of the API key that created it. It also stops working as soon as that user is
+deactivated or that API key is revoked.
 
 `auth/token/create` never widens access: a token that is not `owner` or `admin` can hand
 on only policies it holds. Asking for anything else yields `default` if the parent can

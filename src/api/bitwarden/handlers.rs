@@ -53,13 +53,19 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>
             .into_response()
     };
 
-    let (org_id, roles): (Uuid, Vec<String>) = if let Some(ref pool) = state.pg_pool {
+    // The session's subject is the API key, so revoking the key ends the session too.
+    let (subject, org_id, roles): (Uuid, Uuid, Vec<String>) = if let Some(ref pool) = state.pg_pool
+    {
         match crate::api::native::keys::resolve_api_key(pool, client_secret).await {
-            Ok(resolved) => (resolved.org_id, resolved.role.into_iter().collect()),
+            Ok(resolved) => (
+                resolved.key_id,
+                resolved.org_id,
+                resolved.role.into_iter().collect(),
+            ),
             Err(_) => return invalid(),
         }
     } else if state.dev_root_token.as_deref() == Some(client_secret) {
-        (state.default_org_id, vec!["owner".into()])
+        (Uuid::new_v4(), state.default_org_id, vec!["owner".into()])
     } else {
         return invalid();
     };
@@ -67,7 +73,7 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>
     // Issue a real JWT so protected routes can validate it
     let access_token = state
         .sessions
-        .issue(Uuid::new_v4(), org_id, &client_id, roles, true, 3600)
+        .issue(subject, org_id, &client_id, roles, true, 3600)
         .unwrap_or_else(|_| Uuid::new_v4().to_string());
 
     (

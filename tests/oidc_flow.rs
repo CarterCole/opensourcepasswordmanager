@@ -42,6 +42,8 @@ struct Idp {
     email_verified: bool,
     /// The `roles` claim.
     roles: Vec<String>,
+    /// The `acr` claim (how strongly the user signed in); empty = none.
+    acr: String,
     /// Reject the token request (as if the code were bad).
     reject: bool,
     jwk: serde_json::Value,
@@ -81,8 +83,11 @@ async fn token(
     let now = chrono::Utc::now().timestamp();
     let mut claims = json!({
         "iss": i.issuer, "aud": CLIENT_ID, "sub": i.sub, "iat": now, "exp": now + 300,
-        "nonce": i.nonce, "email_verified": i.email_verified, "acr": "urn:kith:acr:aal2",
+        "nonce": i.nonce, "email_verified": i.email_verified,
     });
+    if !i.acr.is_empty() {
+        claims["acr"] = json!(i.acr);
+    }
     claims["roles"] = json!(i.roles);
     if let Some(e) = &i.email {
         claims["email"] = json!(e);
@@ -102,6 +107,7 @@ async fn spawn_idp() -> (IdpState, String) {
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(Idp {
         issuer: issuer.clone(),
+        acr: "urn:kith:acr:aal2".into(),
         jwk: json!({
             "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
             "n": B64.encode(rsa.n().to_vec()), "e": B64.encode(rsa.e().to_vec()),
@@ -130,7 +136,7 @@ struct App {
 }
 
 async fn app(db_url: &str, issuer: &str, auto_provision: bool) -> App {
-    app_with(db_url, issuer, auto_provision, vec![]).await
+    app_with(db_url, issuer, auto_provision, vec![], None).await
 }
 
 async fn app_with(
@@ -138,6 +144,7 @@ async fn app_with(
     issuer: &str,
     auto_provision: bool,
     role_map: Vec<(String, String)>,
+    acr_values: Option<&str>,
 ) -> App {
     std::env::set_var("SECRETD_KEK_ID", Uuid::new_v4().to_string());
     std::env::set_var(
@@ -170,7 +177,7 @@ async fn app_with(
         redirect_uri: "http://localhost:8200/api/v1/auth/oidc/kith/callback".into(),
         scopes: vec![],
         auto_provision,
-        acr_values: None,
+        acr_values: acr_values.map(Into::into),
         role_map,
     };
     let mut auth = AuthManager::new();
@@ -493,7 +500,14 @@ async fn sign_in_with_kith() {
     );
 
     // 9. With a role map, the provider's roles decide, whatever the local account says.
-    let gated = app_with(&db, &issuer, false, vec![("god".into(), "owner".into())]).await;
+    let gated = app_with(
+        &db,
+        &issuer,
+        false,
+        vec![("god".into(), "owner".into())],
+        None,
+    )
+    .await;
     // No mapped role: refused, even for an already linked user, and nobody is created.
     let new = format!("new-{tag}@example.com");
     let new_sub = format!("did:kith:new{tag}");
@@ -531,4 +545,54 @@ async fn sign_in_with_kith() {
             assert_eq!(seen.get_or_insert(claims.sub.clone()), &claims.sub);
         }
     }
+    // 10. `acr_values` is enforced, not only requested: the user's browser carries the
+    // request and can drop it, so a login the provider reports as weaker is refused.
+    let strict = app_with(&db, &issuer, false, vec![], Some("urn:kith:acr:aal2")).await;
+    let r = get_req(&strict, "/api/v1/auth/oidc/kith/start", None).await;
+    assert!(
+        r.location.contains("acr_values=urn%3Akith%3Aacr%3Aaal2"),
+        "{}",
+        r.location
+    );
+    for (acr, allowed) in [
+        ("urn:kith:acr:aal1", false),
+        ("", false),
+        ("urn:kith:acr:aal2", true),
+        ("urn:kith:acr:aal3", true),
+    ] {
+        let (cb, cookie) = begin(&strict, &idp, &sub, Some(&ada), true).await;
+        idp.lock().unwrap().acr = acr.into();
+        let r = get_req(&strict, &cb, Some(&cookie)).await;
+        if allowed {
+            assert_eq!(r.location, "/ui/login?oidc=ok", "acr {acr:?}");
+            assert_eq!(session_of(&strict, &r).sub, ada_id.to_string());
+        } else {
+            assert_eq!(r.location, "/ui/login?oidc_error=weak_login", "acr {acr:?}");
+            assert!(!r.cookies.iter().any(|c| c.starts_with("secretd_token=")));
+        }
+    }
+    // Without `acr_values`, the same weak login is accepted as before.
+    let (cb, cookie) = begin(&app, &idp, &sub, Some(&ada), true).await;
+    idp.lock().unwrap().acr = "urn:kith:acr:aal1".into();
+    let r = get_req(&app, &cb, Some(&cookie)).await;
+    assert_eq!(r.location, "/ui/login?oidc=ok");
+    idp.lock().unwrap().acr = "urn:kith:acr:aal2".into();
+
+    // 11. Deactivating a user ends the sessions they already hold, at once.
+    let session = r
+        .cookies
+        .iter()
+        .find(|c| c.starts_with("secretd_token="))
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string();
+    let me = get_req(&app, "/api/v1/auth/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    sqlx::query("UPDATE users SET is_active = FALSE WHERE id = $1")
+        .bind(ada_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let me = get_req(&app, "/api/v1/auth/me", Some(&session)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{}", me.body);
 }

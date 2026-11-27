@@ -4,7 +4,8 @@
 //! Authorization-code flow with PKCE (S256, always — Kith requires it for every
 //! client), a per-login `state` bound to the browser by a cookie, and a `nonce`
 //! checked in the ID token. ID tokens are verified against the provider's JWKS
-//! (RS256 or EdDSA only), with `iss`, `aud`, `exp` and `nonce` all required.
+//! (RS256 or EdDSA only), with `iss`, `aud`, `exp` and `nonce` all required. When
+//! `acr_values` is configured, the ID token's `acr` must meet it ([`acr_satisfies`]).
 //!
 //! This module only talks to the provider. Mapping the verified identity to a
 //! local user lives in `api::native::oidc`.
@@ -123,6 +124,19 @@ impl OidcProvider {
 
     pub fn issuer(&self) -> &str {
         &self.cfg.issuer
+    }
+
+    /// Whether `id` signed in as strongly as the configured `acr_values` demands.
+    ///
+    /// `acr_values` is only a request, and it reaches the provider through the
+    /// browser, where the user can drop it. The ID token's `acr` is what says how the
+    /// login was actually done, so that is what must be checked. True when nothing is
+    /// configured.
+    pub fn acr_ok(&self, id: &OidcIdentity) -> bool {
+        self.cfg
+            .acr_values
+            .as_deref()
+            .is_none_or(|wanted| acr_satisfies(wanted, id.acr.as_deref()))
     }
 
     /// Whether the session cookie and flow cookie should be marked `Secure`.
@@ -281,6 +295,42 @@ pub fn build_authorization_url(
         }
     }
     Ok(url.into())
+}
+
+/// The assurance level an `acr` value names, for the ordered forms Kith uses:
+/// `urn:kith:acr:aal2`, `aal2`, or NIST's `http://idmanagement.gov/ns/assurance/aal/2`.
+fn aal_of(acr: &str) -> Option<u8> {
+    [
+        "urn:kith:acr:aal",
+        "http://idmanagement.gov/ns/assurance/aal/",
+        "aal",
+    ]
+    .iter()
+    .find_map(|prefix| acr.strip_prefix(prefix))
+    .and_then(|level| level.parse().ok())
+}
+
+/// Does an ID token's `acr` (`got`) meet the space-separated `acr_values` we asked
+/// for (`wanted`)?
+///
+/// One of the listed values always does. Assurance levels are ordered, so a level at
+/// or above the lowest one listed does too (asking for `aal2` accepts `aal3`). A
+/// missing or unrecognised `acr` never does.
+pub fn acr_satisfies(wanted: &str, got: Option<&str>) -> bool {
+    let wanted: Vec<&str> = wanted.split_whitespace().collect();
+    if wanted.is_empty() {
+        return true;
+    }
+    let Some(got) = got else {
+        return false;
+    };
+    if wanted.contains(&got) {
+        return true;
+    }
+    match (aal_of(got), wanted.iter().filter_map(|w| aal_of(w)).min()) {
+        (Some(level), Some(least)) => level >= least,
+        _ => false,
+    }
 }
 
 /// RFC 7636 S256: `BASE64URL(SHA256(verifier))`.
@@ -754,6 +804,64 @@ mod tests {
         ] {
             assert!(roles(none.clone()).is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn acr_must_meet_what_was_asked() {
+        // Nothing asked: anything goes, even no acr at all.
+        assert!(acr_satisfies("", None));
+        assert!(acr_satisfies("  ", Some("urn:kith:acr:aal1")));
+        // The level asked for, or a higher one.
+        assert!(acr_satisfies(
+            "urn:kith:acr:aal2",
+            Some("urn:kith:acr:aal2")
+        ));
+        assert!(acr_satisfies(
+            "urn:kith:acr:aal2",
+            Some("urn:kith:acr:aal3")
+        ));
+        assert!(acr_satisfies(
+            "urn:kith:acr:aal2",
+            Some("http://idmanagement.gov/ns/assurance/aal/2")
+        ));
+        // Several listed: the least strict is the floor.
+        assert!(acr_satisfies(
+            "urn:kith:acr:aal3 urn:kith:acr:aal2",
+            Some("urn:kith:acr:aal2")
+        ));
+        // Too weak, missing, or not a level we can compare.
+        for weak in [
+            Some("urn:kith:acr:aal1"),
+            Some("urn:kith:acr:aal"),
+            Some("urn:kith:acr:aal-2"),
+            Some("aal2x"),
+            Some(""),
+            Some("0"),
+            None,
+        ] {
+            assert!(!acr_satisfies("urn:kith:acr:aal2", weak), "{weak:?}");
+        }
+        // Unordered values (other providers) must match one listed exactly.
+        assert!(acr_satisfies("silver gold", Some("gold")));
+        assert!(!acr_satisfies("gold", Some("silver")));
+        assert!(!acr_satisfies("gold", Some("urn:kith:acr:aal3")));
+
+        // The provider applies it only when `acr_values` is configured.
+        let k = test_key("k1");
+        let login = |acr: serde_json::Value| {
+            let mut c = good();
+            c["acr"] = acr;
+            verify_id_token(&sign(&k, "k1", c), &k.jwks, ISS, CID, "n1").unwrap()
+        };
+        let strict = OidcProvider::new(cfg()).unwrap();
+        assert!(strict.acr_ok(&login(json!("urn:kith:acr:aal2"))));
+        assert!(!strict.acr_ok(&login(json!("urn:kith:acr:aal1"))));
+        assert!(!strict.acr_ok(&login(json!(null))));
+        let mut lax = cfg();
+        lax.acr_values = None;
+        assert!(OidcProvider::new(lax)
+            .unwrap()
+            .acr_ok(&login(json!("urn:kith:acr:aal1"))));
     }
 
     #[test]

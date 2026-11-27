@@ -252,6 +252,7 @@ pub async fn resolve_api_key(pool: &sqlx::PgPool, raw_key: &str) -> anyhow::Resu
                 org_id: row.get("org_id"),
                 role: row.try_get("role_name").ok().flatten(),
                 scopes,
+                expires_at: row.try_get("expires_at").ok().flatten(),
             });
         }
     }
@@ -265,4 +266,6 @@ pub struct ResolvedKey {
     pub org_id: Uuid,
     pub role: Option<String>,
     pub scopes: Vec<String>,
+    /// When the key stops working by itself; `None` = never.
+    pub expires_at: Option<DateTime<Utc>>,
 }

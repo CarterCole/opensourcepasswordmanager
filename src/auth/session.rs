@@ -86,6 +86,40 @@ impl SessionService {
     }
 }
 
+/// Whether the principal behind a session or created token may still act.
+///
+/// A JWT is self-contained, so by itself it would keep working until it expired,
+/// even after its user was deactivated or the API key that made it was revoked.
+/// `sub` is the user who signed in, or the user or API key that created the token.
+/// When it names one of those, that one must still be active (for a key: neither
+/// revoked nor expired). A `sub` that names neither (a token made with the dev root
+/// token) has nothing to revoke and passes. Anything we cannot check fails closed.
+pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
+    use sqlx::Row;
+    let Ok(id) = Uuid::parse_str(sub) else {
+        return false;
+    };
+    let row = sqlx::query(
+        "SELECT (SELECT is_active FROM users WHERE id = $1) AS user_active,
+                (SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
+                   FROM api_keys WHERE id = $1) AS key_live",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await;
+    match row {
+        Ok(r) => {
+            let user_active: Option<bool> = r.try_get("user_active").unwrap_or(Some(false));
+            let key_live: Option<bool> = r.try_get("key_live").unwrap_or(Some(false));
+            user_active != Some(false) && key_live != Some(false)
+        }
+        Err(e) => {
+            tracing::error!("cannot check whether token subject {id} is still active: {e}");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

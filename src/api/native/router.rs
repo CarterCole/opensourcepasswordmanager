@@ -149,13 +149,13 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
         }
     }
 
-    // JWT path
+    // JWT path. The user (or the API key that made the token) must still be active.
     match s.sessions.validate(&token) {
-        Ok(claims) => {
+        Ok(claims) if crate::auth::session::subject_is_live(&s.pool, &claims.sub).await => {
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(_) => (
+        _ => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "invalid token"})),
         )

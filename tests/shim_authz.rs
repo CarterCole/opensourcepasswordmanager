@@ -1012,6 +1012,33 @@ async fn api_key_roles_are_enforced() {
     assert_eq!(run(&app, &read, &roleless).await.0, StatusCode::FORBIDDEN);
     assert_untouched(&app, &owner).await;
 
+    // Revoking a key also ends what was made from it: the session it was exchanged
+    // for and the tokens it created, not just the key.
+    let mint = op(
+        "token create",
+        "POST",
+        "/v1/auth/token/create",
+        json!({ "policies": ["reader"] }),
+        "",
+        "",
+    );
+    let (status, body) = run(&app, &mint, &reader).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let child = body["auth"]["client_token"].as_str().unwrap().to_string();
+    for token in [&reader, &reader_session, &child] {
+        assert_eq!(run(&app, &read, token).await.0, StatusCode::OK);
+    }
+    sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE key_prefix = $1")
+        .bind(&reader[..12])
+        .execute(&pool)
+        .await
+        .unwrap();
+    for token in [&reader, &reader_session, &child] {
+        assert_eq!(run(&app, &read, token).await.0, StatusCode::FORBIDDEN);
+    }
+    // Other keys are unaffected.
+    assert_eq!(run(&app, &read, &owner).await.0, StatusCode::OK);
+
     sqlx::query("DELETE FROM organizations WHERE id = $1")
         .bind(org)
         .execute(&pool)

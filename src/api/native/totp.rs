@@ -18,6 +18,23 @@ pub struct CodeBody {
     pub code: String,
 }
 
+/// Throttle code guessing on the signed-in endpoints, per user. A 6-digit code has
+/// only a million values, so without this a stolen session could simply try them
+/// all, for instance to switch 2FA off.
+#[allow(clippy::result_large_err)]
+fn throttle(uid: Uuid) -> Result<String, axum::response::Response> {
+    let key = format!("totp:{uid}");
+    match super::ratelimit::check_and_record(&key) {
+        Ok(()) => Ok(key),
+        Err(retry) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            [("Retry-After", retry.to_string())],
+            Json(json!({"error": "too many attempts; try again later"})),
+        )
+            .into_response()),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn user_id(claims: &Claims) -> Result<Uuid, axum::response::Response> {
     Uuid::parse_str(&claims.sub).map_err(|_| {
@@ -218,6 +235,10 @@ pub async fn verify(
                 .into_response()
         }
     };
+    let rl_key = match throttle(uid) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     if !TotpService::verify(&secret, &body.code, &email) {
         return (
             StatusCode::BAD_REQUEST,
@@ -225,6 +246,7 @@ pub async fn verify(
         )
             .into_response();
     }
+    super::ratelimit::reset(&rl_key);
 
     let (plain, hashes) = match BackupCodes::generate() {
         Ok(t) => t,
@@ -314,7 +336,12 @@ pub async fn disable(
     let email: String = row.get("email");
     let sealed: Option<Vec<u8>> = row.try_get("totp_secret_encrypted").ok().flatten();
 
-    // Require a valid current code to disable, so a hijacked session can't drop 2FA.
+    // Require a valid current code to disable, so a hijacked session can't drop 2FA
+    // (and throttle the attempts, so it can't guess one either).
+    let rl_key = match throttle(uid) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let valid = sealed
         .and_then(|b| s.crypto.open(&b).ok())
         .and_then(|b| String::from_utf8(b).ok())
@@ -327,6 +354,7 @@ pub async fn disable(
         )
             .into_response();
     }
+    super::ratelimit::reset(&rl_key);
 
     if let Err(e) = sqlx::query(
         "UPDATE users SET totp_secret_encrypted = NULL, totp_enrolled_at = NULL, backup_codes_hash = NULL WHERE id = $1",
