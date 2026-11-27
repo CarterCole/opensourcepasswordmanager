@@ -38,6 +38,22 @@ pub struct OidcIdentity {
     pub email_verified: bool,
     pub name: Option<String>,
     pub acr: Option<String>,
+    /// The provider's `roles` claim (Kith: roles from the hub's policy org).
+    pub roles: Vec<String>,
+}
+
+impl OidcIdentity {
+    /// The secretd roles `role_map` grants this identity, without duplicates.
+    pub fn mapped_roles(&self, role_map: &[(String, String)]) -> Vec<String> {
+        let mut out: Vec<String> = role_map
+            .iter()
+            .filter(|(theirs, _)| self.roles.contains(theirs))
+            .map(|(_, ours)| ours.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,6 +100,10 @@ impl OidcProvider {
             cfg.scopes = ["openid", "email", "profile"].map(String::from).into();
         } else if !cfg.scopes.iter().any(|s| s == "openid") {
             cfg.scopes.insert(0, "openid".into());
+        }
+        // Kith releases the `roles` claim under the `groups` scope.
+        if !cfg.role_map.is_empty() && !cfg.scopes.iter().any(|s| s == "groups") {
+            cfg.scopes.push("groups".into());
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -361,6 +381,15 @@ pub fn verify_id_token(
         email_verified,
         name: s("name").or_else(|| s("preferred_username")),
         acr: s("acr"),
+        roles: claims
+            .get("roles")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -640,6 +669,7 @@ mod tests {
             scopes: vec![],
             auto_provision: false,
             acr_values: Some("urn:kith:acr:aal2".into()),
+            role_map: vec![],
         }
     }
 
@@ -697,6 +727,33 @@ mod tests {
             OidcProvider::new(c).unwrap().config().scopes,
             ["openid", "email"]
         );
+    }
+
+    #[test]
+    fn role_map_adds_the_groups_scope_and_maps_only_listed_roles() {
+        let mut c = cfg();
+        c.role_map = vec![("god".into(), "owner".into())];
+        let p = OidcProvider::new(c).unwrap();
+        assert_eq!(p.config().scopes, ["openid", "email", "profile", "groups"]);
+
+        let k = test_key("k1");
+        let roles = |claim: serde_json::Value| {
+            let mut c = good();
+            c["roles"] = claim;
+            verify_id_token(&sign(&k, "k1", c), &k.jwks, ISS, CID, "n1")
+                .unwrap()
+                .mapped_roles(&p.config().role_map)
+        };
+        assert_eq!(roles(json!(["other", "god"])), ["owner"]);
+        // Absent, malformed or merely similar roles grant nothing.
+        for none in [
+            json!(null),
+            json!([]),
+            json!("god"),
+            json!(["God", "owner"]),
+        ] {
+            assert!(roles(none.clone()).is_empty(), "{none}");
+        }
     }
 
     #[test]

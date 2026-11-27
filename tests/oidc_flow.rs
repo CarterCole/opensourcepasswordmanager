@@ -40,6 +40,8 @@ struct Idp {
     sub: String,
     email: Option<String>,
     email_verified: bool,
+    /// The `roles` claim.
+    roles: Vec<String>,
     /// Reject the token request (as if the code were bad).
     reject: bool,
     jwk: serde_json::Value,
@@ -81,6 +83,7 @@ async fn token(
         "iss": i.issuer, "aud": CLIENT_ID, "sub": i.sub, "iat": now, "exp": now + 300,
         "nonce": i.nonce, "email_verified": i.email_verified, "acr": "urn:kith:acr:aal2",
     });
+    claims["roles"] = json!(i.roles);
     if let Some(e) = &i.email {
         claims["email"] = json!(e);
     }
@@ -127,6 +130,15 @@ struct App {
 }
 
 async fn app(db_url: &str, issuer: &str, auto_provision: bool) -> App {
+    app_with(db_url, issuer, auto_provision, vec![]).await
+}
+
+async fn app_with(
+    db_url: &str,
+    issuer: &str,
+    auto_provision: bool,
+    role_map: Vec<(String, String)>,
+) -> App {
     std::env::set_var("SECRETD_KEK_ID", Uuid::new_v4().to_string());
     std::env::set_var(
         "SECRETD_KEK",
@@ -159,6 +171,7 @@ async fn app(db_url: &str, issuer: &str, auto_provision: bool) -> App {
         scopes: vec![],
         auto_provision,
         acr_values: None,
+        role_map,
     };
     let mut auth = AuthManager::new();
     let oidc = Arc::new(OidcService::new(vec![oidc_cfg.clone()]).unwrap());
@@ -251,7 +264,7 @@ async fn begin(
         q["redirect_uri"],
         "http://localhost:8200/api/v1/auth/oidc/kith/callback"
     );
-    assert_eq!(q["scope"], "openid email profile");
+    assert!(q["scope"].starts_with("openid email profile"));
     {
         let mut i = idp.lock().unwrap();
         i.challenge = q["code_challenge"].clone();
@@ -478,4 +491,44 @@ async fn sign_in_with_kith() {
         get_req(&app, &cb, Some(&cookie)).await.location,
         "/ui/login?oidc_error=denied"
     );
+
+    // 9. With a role map, the provider's roles decide, whatever the local account says.
+    let gated = app_with(&db, &issuer, false, vec![("god".into(), "owner".into())]).await;
+    // No mapped role: refused, even for an already linked user, and nobody is created.
+    let new = format!("new-{tag}@example.com");
+    let new_sub = format!("did:kith:new{tag}");
+    for (who, email) in [(&sub, &ada), (&new_sub, &new)] {
+        let (cb, cookie) = begin(&gated, &idp, who, Some(email), true).await;
+        idp.lock().unwrap().roles = vec!["hub-admin".into()];
+        let r = get_req(&gated, &cb, Some(&cookie)).await;
+        assert_eq!(r.location, "/ui/login?oidc_error=not_member");
+        assert!(!r.cookies.iter().any(|c| c.starts_with("secretd_token=")));
+    }
+    assert_eq!(user_count(&gated, &new).await, 0);
+    // A mapped role signs in, creating the user, with a short session.
+    let (cb, cookie) = begin(&gated, &idp, &new_sub, Some(&new), true).await;
+    idp.lock().unwrap().roles = vec!["god".into()];
+    let r = get_req(&gated, &cb, Some(&cookie)).await;
+    assert_eq!(r.location, "/ui/login?oidc=ok");
+    let claims = session_of(&gated, &r);
+    assert_eq!(claims.roles, ["owner"]);
+    assert_eq!(claims.exp - claims.iat, 12 * 3600);
+    assert_eq!(user_count(&gated, &new).await, 1);
+    // No verified email is needed: membership is enough. An unverified address is
+    // ignored, so claiming someone else's never reaches their account.
+    for (who, email) in [("none", None), ("unv", Some(ada.as_str()))] {
+        let subject = format!("did:kith:{who}{tag}");
+        let mut seen = None;
+        for _ in 0..2 {
+            let (cb, cookie) = begin(&gated, &idp, &subject, email, false).await;
+            idp.lock().unwrap().roles = vec!["god".into()];
+            let r = get_req(&gated, &cb, Some(&cookie)).await;
+            assert_eq!(r.location, "/ui/login?oidc=ok");
+            let claims = session_of(&gated, &r);
+            assert!(claims.email.ends_with("@oidc.invalid"), "{}", claims.email);
+            assert_ne!(claims.sub, ada_id.to_string());
+            // The second login finds the same account.
+            assert_eq!(seen.get_or_insert(claims.sub.clone()), &claims.sub);
+        }
+    }
 }

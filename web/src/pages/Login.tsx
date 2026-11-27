@@ -6,6 +6,7 @@ import { cookieLogin, confirmSession, listRedirectProviders, type RedirectProvid
 // Reasons the server gives on /login?oidc_error=… (see src/api/native/oidc.rs).
 const OIDC_ERRORS: Record<string, string> = {
   denied: 'Sign-in was denied.',
+  not_member: 'Your account does not have a role that grants access here.',
   no_account: 'No account here matches that identity. Ask an administrator to invite you.',
   unverified_email: 'Your provider has not verified your email address, so it cannot be matched to an account.',
   expired: 'That sign-in expired or was started in another browser. Try again.',

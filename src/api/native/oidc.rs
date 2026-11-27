@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -27,6 +28,11 @@ use crate::auth::oidc::{random_token, OidcIdentity, OidcProvider};
 /// cannot make a victim's browser finish the attacker's flow).
 const FLOW_COOKIE: &str = "secretd_oidc";
 const FLOW_COOKIE_PATH: &str = "/api/v1/auth/oidc";
+
+/// Session lifetime when roles are managed here (7 days).
+const LOCAL_SESSION_SECS: u32 = 7 * 86400;
+/// Session lifetime when roles come from the provider (12 hours).
+const MAPPED_SESSION_SECS: u32 = 12 * 3600;
 
 fn flow_cookie(state: &str, max_age: u32, secure: bool) -> HeaderValue {
     // Lax, not Strict: the provider redirects back with a cross-site navigation.
@@ -123,6 +129,18 @@ pub async fn callback(
         }
     };
 
+    // With a role map, membership at the provider is checked on every login.
+    let role_map = &p.config().role_map;
+    let mapped = identity.mapped_roles(role_map);
+    if !role_map.is_empty() && mapped.is_empty() {
+        tracing::info!(
+            "oidc[{id}]: {} refused: no mapped role (provider roles: {:?})",
+            identity.subject,
+            identity.roles
+        );
+        return fail("not_member", secure);
+    }
+
     let (user_id, org_id, email) = match resolve_user(&s.pool, &p, &identity).await {
         Ok(u) => u,
         Err(Resolve::Refused(code)) => {
@@ -135,12 +153,19 @@ pub async fn callback(
         }
     };
 
-    let roles = super::auth::fetch_roles(&s.pool, user_id, org_id)
-        .await
-        .unwrap_or_default();
+    // Mapped roles replace local ones and expire sooner, so removing someone at the
+    // provider takes effect within hours.
+    let (roles, ttl) = if role_map.is_empty() {
+        let local = super::auth::fetch_roles(&s.pool, user_id, org_id)
+            .await
+            .unwrap_or_default();
+        (local, LOCAL_SESSION_SECS)
+    } else {
+        (mapped, MAPPED_SESSION_SECS)
+    };
     let token = match s
         .sessions
-        .issue(user_id, org_id, &email, roles, true, 86400 * 7)
+        .issue(user_id, org_id, &email, roles, true, i64::from(ttl))
     {
         Ok(t) => t,
         Err(e) => {
@@ -148,7 +173,7 @@ pub async fn callback(
             return fail("failed", secure);
         }
     };
-    let Some(cookie) = session_cookie(&token, 604800, secure || request_is_https(&headers)) else {
+    let Some(cookie) = session_cookie(&token, ttl, secure || request_is_https(&headers)) else {
         return fail("failed", secure);
     };
     let mut r = redirect("/ui/login?oidc=ok");
@@ -180,6 +205,10 @@ impl From<sqlx::Error> for Resolve {
 ///    later email change at the provider cannot move the login to someone else.
 /// 3. Otherwise, with `auto_provision`, a verified email creates a user with no
 ///    roles. Without it, the login is refused: users are invited by an admin.
+///
+/// With a `role_map`, membership at the provider is the invitation (the caller has
+/// already checked it), so no email is needed: an identity without a verified one
+/// gets its own account under a placeholder address and never links by email.
 async fn resolve_user(
     pool: &sqlx::PgPool,
     p: &OidcProvider,
@@ -209,16 +238,17 @@ async fn resolve_user(
         .await;
     }
 
-    let Some(email) = id.email.as_deref() else {
-        return Err(Resolve::Refused("no_account"));
+    let gated = !p.config().role_map.is_empty();
+    let email = match id.email.as_deref() {
+        Some(e) if id.email_verified => e.to_string(),
+        _ if gated => placeholder_email(id),
+        Some(_) => return Err(Resolve::Refused("unverified_email")),
+        None => return Err(Resolve::Refused("no_account")),
     };
-    if !id.email_verified {
-        return Err(Resolve::Refused("unverified_email"));
-    }
 
     let existing =
         sqlx::query("SELECT id, org_id, email, is_active FROM users WHERE lower(email) = $1")
-            .bind(email)
+            .bind(&email)
             .fetch_optional(pool)
             .await?;
     if let Some(r) = existing {
@@ -228,7 +258,7 @@ async fn resolve_user(
         return finish(pool, r.get("id"), r.get("org_id"), r.get("email"), id, true).await;
     }
 
-    if !p.config().auto_provision {
+    if !p.config().auto_provision && !gated {
         return Err(Resolve::Refused("no_account"));
     }
     let org_id: Uuid =
@@ -239,11 +269,19 @@ async fn resolve_user(
         "INSERT INTO users (org_id, email, display_name) VALUES ($1, $2, $3) RETURNING id",
     )
     .bind(org_id)
-    .bind(email)
+    .bind(&email)
     .bind(&id.name)
     .fetch_one(pool)
     .await?;
-    finish(pool, row.get("id"), org_id, email.to_string(), id, true).await
+    finish(pool, row.get("id"), org_id, email, id, true).await
+}
+
+/// A stable, undeliverable address for an identity that has no verified email
+/// (`users.email` is required and unique). `.invalid` is reserved by RFC 2606.
+fn placeholder_email(id: &OidcIdentity) -> String {
+    let digest = Sha256::digest(format!("{}\n{}", id.issuer, id.subject).as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("{hex}@oidc.invalid")
 }
 
 /// Record the link (when new) and the login time.

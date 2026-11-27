@@ -84,6 +84,28 @@ pub struct OidcConfig {
     /// Sent as `acr_values` (e.g. `urn:kith:acr:aal2` to demand a strong login).
     #[serde(default)]
     pub acr_values: Option<String>,
+    /// `(provider role, secretd role)` pairs. When non-empty the provider's `roles`
+    /// claim decides access: a login needs at least one mapped role, the session gets
+    /// exactly the mapped roles, and users are created on first login.
+    #[serde(default)]
+    pub role_map: Vec<(String, String)>,
+}
+
+/// Parse `god=owner,staff=reader`. Strict: a typo must stop startup, not widen access.
+fn parse_role_map(raw: &str) -> Result<Vec<(String, String)>> {
+    raw.split(',')
+        .map(|pair| {
+            let (theirs, ours) = pair
+                .split_once('=')
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .filter(|(a, _)| !a.is_empty())
+                .with_context(|| format!("role map entry {pair:?} is not <their role>=<role>"))?;
+            if !["owner", "admin", "developer", "reader"].contains(&ours) {
+                bail!("role map: {ours:?} is not one of owner, admin, developer, reader");
+            }
+            Ok((theirs.to_string(), ours.to_string()))
+        })
+        .collect()
 }
 
 /// Path the OIDC callback is served on; the provider's redirect URI must end in it.
@@ -123,6 +145,10 @@ fn kith_from_env(rp_origin: Option<&str>) -> Result<Option<OidcConfig>> {
             .unwrap_or_default(),
         auto_provision: flag("SECRETD_KITH_AUTO_PROVISION"),
         acr_values: var("SECRETD_KITH_ACR_VALUES"),
+        role_map: var("SECRETD_KITH_ROLE_MAP")
+            .map(|m| parse_role_map(&m))
+            .transpose()?
+            .unwrap_or_default(),
     }))
 }
 
@@ -189,5 +215,25 @@ impl Config {
                 rp_origin,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_role_map;
+
+    #[test]
+    fn role_map_is_strict() {
+        let map = parse_role_map("god=owner, staff = reader").unwrap();
+        assert_eq!(
+            map,
+            [
+                ("god".to_string(), "owner".to_string()),
+                ("staff".to_string(), "reader".to_string())
+            ]
+        );
+        for bad in ["god", "=owner", "god=root", "god=owner,", ""] {
+            assert!(parse_role_map(bad).is_err(), "{bad:?}");
+        }
     }
 }

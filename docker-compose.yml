@@ -19,6 +19,12 @@ services:
       SECRETD_KEK_ID: ${SECRETD_KEK_ID:?}
       SECRETD_KEK: ${SECRETD_KEK:?}
       SECRETD_JWT_SECRET: ${SECRETD_JWT_SECRET:?}
+      # "Sign in with Kith", off unless the issuer is set (see README.md).
+      SECRETD_KITH_ISSUER: ${SECRETD_KITH_ISSUER:-}
+      SECRETD_KITH_CLIENT_ID: ${SECRETD_KITH_CLIENT_ID:-}
+      SECRETD_KITH_REDIRECT_URI: ${SECRETD_KITH_REDIRECT_URI:-}
+      SECRETD_KITH_ROLE_MAP: ${SECRETD_KITH_ROLE_MAP:-}
+      SECRETD_KITH_ACR_VALUES: ${SECRETD_KITH_ACR_VALUES:-}
     depends_on:
       postgres:
         condition: service_healthy

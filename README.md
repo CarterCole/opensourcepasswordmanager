@@ -125,6 +125,7 @@ export SECRETD_RP_ORIGIN="https://secretd.example.com"   # redirect URI = <origi
 # export SECRETD_KITH_CLIENT_SECRET=...        # only if the client is confidential
 # export SECRETD_KITH_ACR_VALUES=urn:kith:acr:aal2   # demand a strong login
 # export SECRETD_KITH_AUTO_PROVISION=true      # create users on first login (default: off)
+# export SECRETD_KITH_ROLE_MAP=god=owner       # let the hub's roles decide (see below)
 ```
 
 The login page then shows **Sign in with Kith**. Who gets in:
@@ -137,6 +138,25 @@ The login page then shows **Sign in with Kith**. Who gets in:
 - With no matching user, the login is refused, unless `SECRETD_KITH_AUTO_PROVISION` is
   on. Then a user with no roles is created, again only from a verified email.
 - Deactivated users cannot sign in this way.
+
+#### Limit access to your organization
+
+Without a role map, anyone with a matching or auto-provisioned account gets in, and an
+auto-provisioned user with no roles can still read secrets. If your hub allows open
+signup, set `SECRETD_KITH_ROLE_MAP` instead of auto-provisioning:
+
+```bash
+export SECRETD_KITH_ROLE_MAP="god=owner"                # <hub role>=<owner|admin|developer|reader>
+export SECRETD_KITH_ACR_VALUES="urn:kith:acr:aal2"
+```
+
+secretd then asks for the `groups` scope and reads the ID token's `roles` claim, which a
+hub run with `--policy-org` fills from that org's policy. A login needs at least one
+mapped role. Members are created on first login (no email needed: without a verified one
+the account gets a placeholder address), get only the mapped roles, and sign in again
+after 12 hours. Tokens they created with `auth/token/create` keep their own lifetime.
+Only the Vault API enforces the difference between roles: the cloud-compatible APIs give
+any accepted session full access.
 
 The hub has already checked the passkey, so secretd does not ask for TOTP after it. Issuers
 and endpoints must be `https` (plain `http` only on loopback, for local testing).
