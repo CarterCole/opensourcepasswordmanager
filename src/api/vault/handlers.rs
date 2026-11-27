@@ -287,10 +287,13 @@ pub async fn token_create(
             .into_iter()
             .filter(|p| claims.policies.contains(p))
             .collect();
-        if subset.is_empty() {
+        if !subset.is_empty() {
+            subset
+        } else if crate::auth::policy::covers_default(&claims.policies) {
             vec!["default".to_string()]
         } else {
-            subset
+            // A path-scoped parent must not get a child that reads everything.
+            vec!["deny".to_string()]
         }
     };
 

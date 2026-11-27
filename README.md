@@ -26,8 +26,8 @@ you control.
 - **Auth** — `sk_live_` API keys and HS256 JWT sessions, Argon2-hashed; optional
   email+password with **TOTP 2FA** (backup codes), **WebAuthn passkeys**, and
   **Sign in with [Kith](https://github.com/CarterCole/kith)** (OpenID Connect);
-  role-based access for admin actions and **per-path token policies** on the KV
-  API. The web UI uses an httpOnly, `SameSite=Strict` session cookie.
+  role-based access for admin actions and **[per-path token policies](#access-policies)**
+  on every secrets API. The web UI uses an httpOnly, `SameSite=Strict` session cookie.
 - **Web UI** — a small React dashboard for browsing and editing secrets.
 
 ## Quick start (no Docker)
@@ -156,6 +156,44 @@ vault kv get secret/myapp/db
 AWS_ENDPOINT_URL=http://localhost:8200 \
   aws secretsmanager get-secret-value --secret-id myapp/db
 ```
+
+## Access policies
+
+Every secrets API, the Vault one and each cloud-compatible one, checks the caller's
+policies. An API key's policy is its role; a session or token carries the user's roles
+or the policies it was created with.
+
+| Policy | Grants |
+|--------|--------|
+| `owner`, `admin` (and the dev root token) | everything |
+| `developer` | `read`, `list`, `create`, `update`, `delete` (not `destroy`) |
+| `reader` (`default`) | `read`, `list` |
+| `"<caps> <path>"`, e.g. `"read,list secret/app/*"` | those capabilities on that path (a trailing `*` matches a prefix) |
+| none, `deny` | nothing |
+
+A user or API key with **no role** can reach no secrets (a user created on first
+OpenID Connect login starts this way). Give an API key a `role` when you create it; give
+a user one with `PUT /api/v1/users/{id}/roles/{role}`, then have them sign in again.
+
+`auth/token/create` never widens access: a token that is not `owner` or `admin` can hand
+on only policies it holds. Asking for anything else yields `default` if the parent can
+already read everything, and `deny` otherwise.
+
+The cloud-compatible APIs need the same capabilities as the Vault API, on the Vault path
+of the secret they name. Any write, including a create, needs `update`.
+
+| API | Secret path | `read` | `update` | `delete` | `list` |
+|-----|-------------|--------|----------|----------|--------|
+| AWS | `secret/<name>` | GetSecretValue, BatchGetSecretValue, DescribeSecret, ListSecretVersionIds | CreateSecret, PutSecretValue, UpdateSecret, RestoreSecret, RotateSecret, TagResource, UntagResource | DeleteSecret | ListSecrets, on `secret/` |
+| GCP | `secret/<id>` | get, access | create, addVersion | delete | list, on `secret/` |
+| Azure | `secret/<name>` | get, versions, get deleted | set, recover | delete | list, on `secret/` |
+| Cloudflare | `secret/cf/<store>/<name>` (a store is `secret/cf/<store>`) | get store or secret | create store, write secrets | delete store or secret | secrets of a store, on the store; stores, on `secret/cf`; quota, on `secret/` |
+| Bitwarden | `secret/` for every call | get a collection or policy | create or update a collection | delete a collection | collections, policies, events |
+
+Also: purging an Azure deleted secret needs `destroy`; the Bitwarden member list needs
+`owner` or `admin`; AWS GetRandomPassword needs only a valid credential. The AWS, GCP and
+Azure list calls return every secret, so a rule scoped to a subfolder does not allow
+them. The shims serve the root namespace only and refuse tokens from other namespaces.
 
 ## Architecture
 

@@ -95,14 +95,9 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
         }
     }
     // JWT child token (issued by /auth/token/create or human login) — the token's
-    // roles/policies claim governs what it can do.
+    // roles/policies claim governs what it can do. No roles means no access.
     if let Ok(jwt) = state.sessions.validate(token) {
         if let Ok(org_id) = Uuid::parse_str(&jwt.org) {
-            let policies = if jwt.roles.is_empty() {
-                vec!["default".to_string()]
-            } else {
-                jwt.roles.clone()
-            };
             return Some(VaultClaims {
                 token: token.to_string(),
                 org_id,
@@ -110,17 +105,14 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 api_key: None,
                 token_ns: jwt.ns.clone(),
                 namespace: String::new(),
-                policies,
+                policies: jwt.roles,
             });
         }
     }
     // API key (Postgres only) — the key's role becomes its policy.
     if let Some(ref pool) = state.pg_pool {
         if let Ok(resolved) = crate::api::native::keys::resolve_api_key(pool, token).await {
-            let policies = vec![resolved
-                .role
-                .clone()
-                .unwrap_or_else(|| "default".to_string())];
+            let policies = resolved.role.into_iter().collect();
             return Some(VaultClaims {
                 token: token.to_string(),
                 org_id: resolved.org_id,
@@ -226,15 +218,22 @@ pub async fn cookie_logout(headers: HeaderMap) -> Response {
 // ── Policy enforcement ────────────────────────────────────────────────────────
 
 /// Middleware (runs after auth + namespace resolution): enforce the token's
-/// policies for the KV operation implied by the method and path. `sys/*` and
-/// `auth/*` routes are not path-gated (authentication already being required),
-/// and `token/create` separately restricts delegated policies to a subset.
+/// policies for the KV operation implied by the method and path. A token with no
+/// policies is refused everywhere. `sys/*` and `auth/*` routes are otherwise not
+/// path-gated, and `token/create` separately restricts delegated policies to a
+/// subset.
 pub async fn enforce_policy(req: Request, next: Next) -> Response {
     use crate::auth::policy::{allows, Capability};
 
     let Some(claims) = req.extensions().get::<VaultClaims>().cloned() else {
         return crate::api::vault::error::VaultError::resp(StatusCode::FORBIDDEN, "invalid token");
     };
+    if claims.policies.is_empty() {
+        return crate::api::vault::error::VaultError::resp(
+            StatusCode::FORBIDDEN,
+            "permission denied: token has no roles",
+        );
+    }
 
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();

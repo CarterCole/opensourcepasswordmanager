@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::common::{require_auth, AppState};
+use crate::api::common::{require_auth, secret_target, AppState, Principal};
+use crate::auth::policy::Capability;
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,14 @@ fn not_found(name: &str) -> Response {
     )
 }
 
+fn access_denied() -> Response {
+    aws_error(
+        StatusCode::FORBIDDEN,
+        "AccessDeniedException",
+        "Not authorized",
+    )
+}
+
 fn tags_to_aws(tags: &Value) -> Vec<Value> {
     tags.as_object()
         .map(|m| {
@@ -109,19 +118,17 @@ fn tags_from_aws_array(body: &Value) -> Option<Value> {
 }
 
 // ── dispatcher ────────────────────────────────────────────────────────────────
+// Every handler that touches secrets checks the caller's policy for the secret it
+// names before looking it up, so a refusal says nothing about what exists.
 
 pub async fn dispatch(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return aws_error(
-            StatusCode::FORBIDDEN,
-            "AccessDeniedException",
-            "Not authorized",
-        );
-    }
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return access_denied();
+    };
 
     let target = headers
         .get("X-Amz-Target")
@@ -131,20 +138,20 @@ pub async fn dispatch(
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Object(Default::default()));
 
     match target {
-        "secretsmanager.GetSecretValue" => get_secret_value(state, body).await,
-        "secretsmanager.CreateSecret" => create_secret(state, body).await,
-        "secretsmanager.PutSecretValue" => put_secret_value(state, body).await,
-        "secretsmanager.UpdateSecret" => update_secret(state, body).await,
-        "secretsmanager.DeleteSecret" => delete_secret(state, body).await,
-        "secretsmanager.RestoreSecret" => restore_secret_handler(state, body).await,
-        "secretsmanager.ListSecrets" => list_secrets(state, body).await,
-        "secretsmanager.ListSecretVersionIds" => list_secret_version_ids(state, body).await,
-        "secretsmanager.DescribeSecret" => describe_secret(state, body).await,
-        "secretsmanager.BatchGetSecretValue" => batch_get_secret_value(state, body).await,
+        "secretsmanager.GetSecretValue" => get_secret_value(state, who, body).await,
+        "secretsmanager.CreateSecret" => create_secret(state, who, body).await,
+        "secretsmanager.PutSecretValue" => put_secret_value(state, who, body).await,
+        "secretsmanager.UpdateSecret" => update_secret(state, who, body).await,
+        "secretsmanager.DeleteSecret" => delete_secret(state, who, body).await,
+        "secretsmanager.RestoreSecret" => restore_secret_handler(state, who, body).await,
+        "secretsmanager.ListSecrets" => list_secrets(state, who, body).await,
+        "secretsmanager.ListSecretVersionIds" => list_secret_version_ids(state, who, body).await,
+        "secretsmanager.DescribeSecret" => describe_secret(state, who, body).await,
+        "secretsmanager.BatchGetSecretValue" => batch_get_secret_value(state, who, body).await,
         "secretsmanager.GetRandomPassword" => get_random_password(body).await,
-        "secretsmanager.TagResource" => tag_resource(state, body, true).await,
-        "secretsmanager.UntagResource" => tag_resource(state, body, false).await,
-        "secretsmanager.RotateSecret" => rotate_secret(state, body).await,
+        "secretsmanager.TagResource" => tag_resource(state, who, body, true).await,
+        "secretsmanager.UntagResource" => tag_resource(state, who, body, false).await,
+        "secretsmanager.RotateSecret" => rotate_secret(state, who, body).await,
         _ => aws_error(
             StatusCode::BAD_REQUEST,
             "InvalidRequestException",
@@ -183,7 +190,7 @@ async fn stages_for_version(
 
 // ── handlers ──────────────────────────────────────────────────────────────────
 
-async fn get_secret_value(state: AppState, body: Value) -> Response {
+async fn get_secret_value(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -196,6 +203,9 @@ async fn get_secret_value(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     let version_id_req = body
         .get("VersionId")
@@ -295,7 +305,7 @@ async fn get_secret_value(state: AppState, body: Value) -> Response {
     (StatusCode::OK, Json(resp)).into_response()
 }
 
-async fn create_secret(state: AppState, body: Value) -> Response {
+async fn create_secret(state: AppState, who: Principal, body: Value) -> Response {
     let name = match body.get("Name").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -307,6 +317,9 @@ async fn create_secret(state: AppState, body: Value) -> Response {
         }
     };
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
     let (plaintext, value_type) = extract_secret_value(&body);
     let description = body
         .get("Description")
@@ -350,7 +363,7 @@ async fn create_secret(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn put_secret_value(state: AppState, body: Value) -> Response {
+async fn put_secret_value(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -363,6 +376,9 @@ async fn put_secret_value(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
     let (plaintext, value_type) = extract_secret_value(&body);
 
     match state
@@ -395,7 +411,7 @@ async fn put_secret_value(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn update_secret(state: AppState, body: Value) -> Response {
+async fn update_secret(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -408,6 +424,9 @@ async fn update_secret(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     let existing = match state
         .store
@@ -476,7 +495,7 @@ async fn update_secret(state: AppState, body: Value) -> Response {
         .into_response()
 }
 
-async fn delete_secret(state: AppState, body: Value) -> Response {
+async fn delete_secret(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -489,6 +508,9 @@ async fn delete_secret(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Delete, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     match state
         .store
@@ -511,7 +533,7 @@ async fn delete_secret(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn restore_secret_handler(state: AppState, body: Value) -> Response {
+async fn restore_secret_handler(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -524,6 +546,9 @@ async fn restore_secret_handler(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     match state
         .db
@@ -547,7 +572,11 @@ async fn restore_secret_handler(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn list_secrets(state: AppState, body: Value) -> Response {
+async fn list_secrets(state: AppState, who: Principal, body: Value) -> Response {
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return access_denied();
+    }
+
     let max_results = body
         .get("MaxResults")
         .and_then(|v| v.as_u64())
@@ -609,7 +638,7 @@ async fn list_secrets(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn list_secret_version_ids(state: AppState, body: Value) -> Response {
+async fn list_secret_version_ids(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -622,6 +651,9 @@ async fn list_secret_version_ids(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     let sv = match state
         .store
@@ -681,7 +713,7 @@ async fn list_secret_version_ids(state: AppState, body: Value) -> Response {
         .into_response()
 }
 
-async fn describe_secret(state: AppState, body: Value) -> Response {
+async fn describe_secret(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -694,6 +726,9 @@ async fn describe_secret(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     match state
         .store
@@ -720,7 +755,7 @@ async fn describe_secret(state: AppState, body: Value) -> Response {
     }
 }
 
-async fn batch_get_secret_value(state: AppState, body: Value) -> Response {
+async fn batch_get_secret_value(state: AppState, who: Principal, body: Value) -> Response {
     let ids = match body.get("SecretIdList").and_then(|v| v.as_array()) {
         Some(arr) => arr
             .iter()
@@ -741,6 +776,14 @@ async fn batch_get_secret_value(state: AppState, body: Value) -> Response {
     for id_str in ids {
         let name = strip_arn(&id_str).to_string();
         let (path, sname) = name_to_path_name(&name);
+        if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+            errors.push(json!({
+                "SecretId": id_str,
+                "ErrorCode": "AccessDeniedException",
+                "Message": "Not authorized",
+            }));
+            continue;
+        }
         match state
             .store
             .get(state.default_env_id, &path, &sname, None)
@@ -831,7 +874,7 @@ async fn get_random_password(body: Value) -> Response {
     }
 }
 
-async fn tag_resource(state: AppState, body: Value, adding: bool) -> Response {
+async fn tag_resource(state: AppState, who: Principal, body: Value, adding: bool) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -844,6 +887,9 @@ async fn tag_resource(state: AppState, body: Value, adding: bool) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     let sv = match state
         .store
@@ -889,7 +935,7 @@ async fn tag_resource(state: AppState, body: Value, adding: bool) -> Response {
     }
 }
 
-async fn rotate_secret(state: AppState, body: Value) -> Response {
+async fn rotate_secret(state: AppState, who: Principal, body: Value) -> Response {
     let secret_id_str = match body.get("SecretId").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
         None => {
@@ -902,6 +948,9 @@ async fn rotate_secret(state: AppState, body: Value) -> Response {
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
+    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+        return access_denied();
+    }
 
     let sv = match state
         .store

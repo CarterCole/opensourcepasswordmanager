@@ -7,7 +7,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-use crate::api::common::{require_auth, AppState};
+use crate::api::common::{require_auth, secret_target, AppState};
+use crate::auth::policy::Capability;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -28,6 +29,14 @@ fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": { "code": "Unauthorized", "message": "Not authorized" } })),
+    )
+        .into_response()
+}
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": { "code": "Forbidden", "message": "Not authorized" } })),
     )
         .into_response()
 }
@@ -68,8 +77,11 @@ pub async fn set_secret(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::Update, &secret_target("/", &name)) {
+        return forbidden();
     }
 
     let value = body.get("value").and_then(|v| v.as_str()).unwrap_or("");
@@ -106,8 +118,11 @@ pub async fn get_secret(
     Path((vault, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::Read, &secret_target("/", &name)) {
+        return forbidden();
     }
 
     match state
@@ -136,8 +151,11 @@ pub async fn get_secret_version(
     Path((vault, name, version)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::Read, &secret_target("/", &name)) {
+        return forbidden();
     }
 
     match state
@@ -165,8 +183,11 @@ pub async fn delete_secret(
     Path((vault, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::Delete, &secret_target("/", &name)) {
+        return forbidden();
     }
 
     match state
@@ -202,8 +223,11 @@ pub async fn list_secrets(
     Path(vault): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return forbidden();
     }
 
     match state.store.list(state.default_env_id, "/").await {
@@ -239,8 +263,11 @@ pub async fn list_versions(
     Path((vault, name)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
+    };
+    if !who.can(Capability::Read, &secret_target("/", &name)) {
+        return forbidden();
     }
 
     match state
@@ -269,20 +296,50 @@ pub async fn list_versions(
 
 // ── deleted secret endpoints ──────────────────────────────────────────────────
 
-pub async fn get_deleted(Path((_vault, name)): Path<(String, String)>) -> Response {
+pub async fn get_deleted(
+    State(state): State<AppState>,
+    Path((_vault, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return unauthorized();
+    };
+    if !who.can(Capability::Read, &secret_target("/", &name)) {
+        return forbidden();
+    }
     azure_error(
         "SecretNotFound",
         &format!("Deleted secret {name} was not found."),
     )
 }
 
-pub async fn recover_secret(Path((_vault, name)): Path<(String, String)>) -> Response {
+pub async fn recover_secret(
+    State(state): State<AppState>,
+    Path((_vault, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return unauthorized();
+    };
+    if !who.can(Capability::Update, &secret_target("/", &name)) {
+        return forbidden();
+    }
     azure_error(
         "SecretNotFound",
         &format!("Deleted secret {name} was not found."),
     )
 }
 
-pub async fn purge_secret(Path((_vault, _name)): Path<(String, String)>) -> Response {
+pub async fn purge_secret(
+    State(state): State<AppState>,
+    Path((_vault, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return unauthorized();
+    };
+    if !who.can(Capability::Destroy, &secret_target("/", &name)) {
+        return forbidden();
+    }
     StatusCode::NO_CONTENT.into_response()
 }

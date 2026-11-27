@@ -9,7 +9,8 @@ use axum::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::common::{require_auth, AppState};
+use crate::api::common::{require_auth, secret_target, AppState};
+use crate::auth::policy::Capability;
 
 // ── response wrapper ──────────────────────────────────────────────────────────
 
@@ -69,6 +70,16 @@ fn cf_path(store: &str) -> String {
     format!("/cf/{store}")
 }
 
+/// Policy target of a store: `secret/cf/<store>`.
+fn store_target(store: &str) -> String {
+    secret_target("/cf", store)
+}
+
+/// Policy target of a secret in a store: `secret/cf/<store>/<name>`.
+fn entry_target(store: &str, name: &str) -> String {
+    secret_target(&cf_path(store), name)
+}
+
 // ── quota ─────────────────────────────────────────────────────────────────────
 
 pub async fn get_quota(
@@ -76,7 +87,10 @@ pub async fn get_quota(
     Path((_account,)): Path<(String,)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
         return cf_forbidden();
     }
     let count = state
@@ -95,7 +109,10 @@ pub async fn list_stores(
     Path((_account,)): Path<(String,)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::List, &secret_target("/", "cf")) {
         return cf_forbidden();
     }
     let store_id = Uuid::new_v4().to_string();
@@ -108,13 +125,16 @@ pub async fn create_store(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
-    }
+    };
     let name = body
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("default");
+    if !who.can(Capability::Update, &store_target(name)) {
+        return cf_forbidden();
+    }
     let store_id = Uuid::new_v4().to_string();
     cf_ok(store_object(&store_id, name))
 }
@@ -124,7 +144,10 @@ pub async fn get_store(
     Path((_account, store)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::Read, &store_target(&store)) {
         return cf_forbidden();
     }
     cf_ok(store_object(&store, "default"))
@@ -132,10 +155,13 @@ pub async fn get_store(
 
 pub async fn delete_store(
     State(state): State<AppState>,
-    Path((_account, _store)): Path<(String, String)>,
+    Path((_account, store)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::Delete, &store_target(&store)) {
         return cf_forbidden();
     }
     cf_ok(Value::Null)
@@ -148,14 +174,19 @@ pub async fn list_store_secrets(
     Path((_account, store)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::List, &store_target(&store)) {
         return cf_forbidden();
     }
     let path = cf_path(&store);
     match state.store.list(state.default_env_id, &path).await {
         Ok(secrets) => {
+            // The backend matches by prefix; keep neighbouring stores out.
             let items: Vec<Value> = secrets
                 .iter()
+                .filter(|s| s.path == path)
                 .map(|s| secret_meta_object(&s.id.to_string(), &s.name, &store))
                 .collect();
             let n = items.len();
@@ -171,15 +202,24 @@ pub async fn batch_create_secrets(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
-    }
+    };
     let path = cf_path(&store);
 
     let items = match body.as_array() {
         Some(a) => a.clone(),
         None => return cf_error(StatusCode::BAD_REQUEST, 7001, "body must be an array"),
     };
+
+    // All or nothing: refuse the batch before writing any of it.
+    let allowed = items
+        .iter()
+        .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
+        .all(|name| who.can(Capability::Update, &entry_target(&store, name)));
+    if !allowed {
+        return cf_forbidden();
+    }
 
     let mut results = Vec::new();
     for item in &items {
@@ -212,7 +252,10 @@ pub async fn get_store_secret(
     Path((_account, store, secret)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::Read, &entry_target(&store, &secret)) {
         return cf_forbidden();
     }
     let path = cf_path(&store);
@@ -236,15 +279,22 @@ pub async fn update_store_secret(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
-    }
+    };
     let path = cf_path(&store);
     let name = body
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or(&secret)
         .to_string();
+    // The body may name a different secret than the URL; both must be allowed.
+    if ![&secret, &name]
+        .iter()
+        .all(|n| who.can(Capability::Update, &entry_target(&store, n)))
+    {
+        return cf_forbidden();
+    }
     let value = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
 
     match state
@@ -269,7 +319,10 @@ pub async fn delete_store_secret(
     Path((_account, store, secret)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return cf_forbidden();
+    };
+    if !who.can(Capability::Delete, &entry_target(&store, &secret)) {
         return cf_forbidden();
     }
     let path = cf_path(&store);
