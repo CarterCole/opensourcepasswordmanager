@@ -2,6 +2,9 @@
 use axum::http::{HeaderMap, StatusCode};
 use std::sync::Arc;
 
+use crate::api::vault::auth::{authenticate_token, ns_allows, VaultState};
+use crate::auth::policy::{self, Capability};
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<crate::core::SecretStore>,
@@ -16,9 +19,58 @@ pub struct AppState {
     pub sessions: Arc<crate::auth::SessionService>,
 }
 
-/// Validate a request against the configured backend. Returns Ok(()) only when
-/// the caller presents a credential we can actually verify; Err(FORBIDDEN)
-/// otherwise. Fails closed — there are no "header is present" shortcuts.
+impl AppState {
+    /// The same backend seen by the Vault API, so both authenticate alike.
+    fn vault_state(&self) -> VaultState {
+        VaultState {
+            store: self.store.clone(),
+            db: self.db.clone(),
+            dev_root_token: self.dev_root_token.clone(),
+            default_org_id: self.default_org_id,
+            default_env_id: self.default_env_id,
+            pg_pool: self.pg_pool.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+}
+
+/// A verified caller of a cloud-compat shim, and what its policies let it do.
+pub struct Principal {
+    policies: Vec<String>,
+}
+
+impl Principal {
+    /// True if the caller's policies grant `cap` on `target` (see [`secret_target`]).
+    pub fn can(&self, cap: Capability, target: &str) -> bool {
+        policy::allows(&self.policies, target, cap)
+    }
+
+    /// True for the dev root token and the owner/admin roles.
+    pub fn is_admin(&self) -> bool {
+        policy::is_root(&self.policies)
+    }
+}
+
+/// The policy target of the secret `name` in the stored folder `path`: the same
+/// `secret/<path>` the Vault KV API checks. An empty `name` in `/` is the root
+/// listing target, `secret/`.
+///
+/// Only the one leading slash is dropped, so that secrets stored apart (`/x` and
+/// `x`) never share a target.
+pub fn secret_target(path: &str, name: &str) -> String {
+    let folder = path.strip_prefix('/').unwrap_or(path);
+    let sep = if folder.is_empty() || folder.ends_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    format!("secret/{folder}{sep}{name}")
+}
+
+/// Authenticate a shim request. Returns the caller only when it presents a
+/// credential we can actually verify; Err(FORBIDDEN) otherwise. Fails closed —
+/// there are no "header is present" shortcuts. Authentication grants nothing by
+/// itself: each handler must check [`Principal::can`] for what it touches.
 ///
 /// A candidate credential is collected from any of:
 ///  - `Authorization: Bearer <token>` / `X-Vault-Token` (JWT or `sk_live_` key)
@@ -27,9 +79,9 @@ pub struct AppState {
 ///    header — since the SigV4 signature itself cannot be verified without the
 ///    shared secret, the access-key-id must itself be a valid API key / dev token
 ///
-/// Each candidate is checked against: the dev root token, a valid JWT session,
-/// or a valid API key (Postgres). If none verifies, access is denied.
-pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+/// The first candidate that verifies supplies the policies, exactly as it would
+/// on the Vault API.
+pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<Principal, StatusCode> {
     let mut candidates: Vec<String> = Vec::new();
 
     if let Some(v) = headers.get("Authorization").and_then(|v| v.to_str().ok()) {
@@ -54,33 +106,18 @@ pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), S
         candidates.push(c);
     }
 
-    candidates.retain(|c| !c.is_empty());
-    if candidates.is_empty() {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    // The cloud-compat shims all operate on the default organization's default
-    // environment, so a credential is only accepted when it belongs to that org.
-    // This stops a token issued for another org from reaching these secrets.
+    let vault = state.vault_state();
     for token in &candidates {
-        // Dev root token (only set when explicitly configured) — the default-org root.
-        if state.dev_root_token.as_deref() == Some(token.as_str()) {
-            return Ok(());
-        }
-        // JWT session token — must be scoped to the default org.
-        if let Ok(claims) = state.sessions.validate(token) {
-            if uuid::Uuid::parse_str(&claims.org) == Ok(state.default_org_id) {
-                return Ok(());
-            }
+        let Some(claims) = authenticate_token(&vault, token).await else {
             continue;
-        }
-        // API key (Postgres only) — must belong to the default org.
-        if let Some(ref pool) = state.pg_pool {
-            if let Ok(resolved) = crate::api::native::keys::resolve_api_key(pool, token).await {
-                if resolved.org_id == state.default_org_id {
-                    return Ok(());
-                }
-            }
+        };
+        // The cloud-compat shims all operate on the default organization's default
+        // environment in the root namespace, so a credential is only accepted when
+        // it belongs to that org and is not confined to a child namespace.
+        if claims.org_id == state.default_org_id && ns_allows(&claims.token_ns, "") {
+            return Ok(Principal {
+                policies: claims.policies,
+            });
         }
     }
 

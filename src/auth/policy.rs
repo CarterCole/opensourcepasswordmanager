@@ -10,6 +10,8 @@
 //! - `default` — read, list (least privilege; the fallback for new child tokens)
 //! - `deny` — nothing
 //!
+//! No policies at all grants nothing.
+//!
 //! Globs support a trailing `*` (prefix match) or `*` alone (match anything).
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +48,18 @@ pub fn is_root(policies: &[String]) -> bool {
     policies
         .iter()
         .any(|p| matches!(p.trim(), "root" | "owner" | "admin" | "sudo"))
+}
+
+/// True if the policy set holds a built-in that already reads every path, so
+/// handing a child the `default` policy cannot widen its access.
+pub fn covers_default(policies: &[String]) -> bool {
+    is_root(policies)
+        || policies.iter().any(|p| {
+            matches!(
+                p.trim(),
+                "developer" | "reader" | "read-only" | "readonly" | "default"
+            )
+        })
 }
 
 fn policy_allows(policy: &str, path: &str, cap: Capability) -> bool {
@@ -121,6 +135,17 @@ mod tests {
         assert!(allows(&p, "secret/app/db", Update));
         assert!(!allows(&p, "secret/app/db", Destroy));
         assert!(!allows(&p, "secret/other/x", Read)); // outside the glob
+    }
+
+    #[test]
+    fn only_broad_readers_cover_default() {
+        for p in ["root", "owner", "developer", "reader", "default"] {
+            assert!(covers_default(&[p.into()]), "{p}");
+        }
+        for p in ["deny", "read secret/app/*", "read,list *", "unknown"] {
+            assert!(!covers_default(&[p.into()]), "{p}");
+        }
+        assert!(!covers_default(&[]));
     }
 
     #[test]

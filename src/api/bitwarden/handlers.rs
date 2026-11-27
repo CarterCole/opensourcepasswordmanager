@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::common::{require_auth, AppState};
+use crate::api::common::{require_auth, secret_target, AppState};
+use crate::auth::policy::Capability;
 
 // ── OAuth2 token ──────────────────────────────────────────────────────────────
 
@@ -82,10 +83,15 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>
 }
 
 // ── collections ───────────────────────────────────────────────────────────────
+// Collections, events and policies name no secret path (most are stubs), so they
+// are checked against the root, `secret/`.
 
 pub async fn list_collections(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return bw_forbidden();
     }
 
     match state.store.list(state.default_env_id, "/").await {
@@ -121,8 +127,11 @@ pub async fn create_collection(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::Update, &secret_target("/", "")) {
+        return bw_forbidden();
     }
 
     let name = body
@@ -149,8 +158,11 @@ pub async fn get_collection(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::Read, &secret_target("/", "")) {
+        return bw_forbidden();
     }
 
     (
@@ -173,8 +185,11 @@ pub async fn update_collection(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::Update, &secret_target("/", "")) {
+        return bw_forbidden();
     }
 
     let name = body
@@ -200,8 +215,11 @@ pub async fn delete_collection(
     headers: HeaderMap,
     Path(_id): Path<String>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::Delete, &secret_target("/", "")) {
+        return bw_forbidden();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -209,8 +227,12 @@ pub async fn delete_collection(
 // ── members ───────────────────────────────────────────────────────────────────
 
 pub async fn list_members(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    // Account data, not a secret: admin only, as on /api/v1/users.
+    if !who.is_admin() {
+        return bw_forbidden();
     }
 
     // In SQLite/dev mode there's no pg_pool — return empty list
@@ -262,8 +284,11 @@ pub async fn list_members(State(state): State<AppState>, headers: HeaderMap) -> 
 // ── events ────────────────────────────────────────────────────────────────────
 
 pub async fn list_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return bw_forbidden();
     }
     (
         StatusCode::OK,
@@ -275,8 +300,11 @@ pub async fn list_events(State(state): State<AppState>, headers: HeaderMap) -> R
 // ── policies ──────────────────────────────────────────────────────────────────
 
 pub async fn list_policies(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return bw_forbidden();
     }
     (
         StatusCode::OK,
@@ -290,8 +318,11 @@ pub async fn get_policy(
     headers: HeaderMap,
     Path(policy_type): Path<String>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
+    let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
+    };
+    if !who.can(Capability::Read, &secret_target("/", "")) {
+        return bw_forbidden();
     }
     (
         StatusCode::OK,
@@ -307,7 +338,11 @@ pub async fn get_policy(
         .into_response()
 }
 
-// ── error helper ──────────────────────────────────────────────────────────────
+// ── error helpers ─────────────────────────────────────────────────────────────
+
+fn bw_forbidden() -> Response {
+    bw_error(StatusCode::FORBIDDEN, "Not authorized")
+}
 
 fn bw_error(status: StatusCode, message: &str) -> Response {
     (

@@ -42,9 +42,35 @@ These are documented so operators can make informed decisions:
 - **Rate limiting is per-instance and in-memory.** The built-in auth throttle
   does not coordinate across replicas; for multi-instance deployments add a
   shared limiter or a WAF / reverse proxy.
+- **Namespace administration is not policy-gated.** Any token with at least one
+  policy, however narrow, can list, create and delete (empty) namespaces under
+  `sys/namespaces`.
+- **`delete` can purge.** `DELETE /v1/{mount}/metadata/{path}` permanently removes
+  every version and needs only `delete`, so `developer` and `delete` rules can
+  destroy data this way.
+- **API key `scopes` are not enforced.** Only the key's role grants access.
+- **Sessions are not revocable.** Roles are read at sign-in and carried in the JWT,
+  so removing a role or deactivating a user takes effect when the session expires.
+- **AWS SigV4 signatures are not verified.** The access key id must itself be an API
+  key (or the dev token) and works as a bearer credential; use TLS.
 
 ## Recently hardened
 
+- **Token policies are enforced on every secrets API.** Earlier releases (up to
+  0.2.4) let the AWS, GCP, Azure, Bitwarden and Cloudflare APIs read, write and
+  delete any secret with any valid API key or token of the organization, whatever
+  its role or policies. Each operation now needs the same capability on the same
+  `secret/<path>` as the Vault API (see "Access policies" in the README), tokens
+  confined to a child namespace are refused, and the Bitwarden member list is
+  admin only.
+- **No roles means no access.** A session or API key without a role used to get
+  the `default` policy, which reads every secret. It is now refused by the Vault
+  API and the shims. If you rely on a key created without a role, create a new one
+  with `"role": "reader"` (or higher).
+- **`auth/token/create` no longer widens access.** A path-scoped or `deny` token
+  could request a child holding `default`; it now gets `deny`.
+- A Cloudflare store listing no longer includes secrets of other stores whose
+  names start with the same characters.
 - **WebAuthn / passkey authentication** (via `webauthn-rs`): registration for
   signed-in users and passwordless passkey login. Opt-in — enabled only when
   `SECRETD_RP_ID` and `SECRETD_RP_ORIGIN` are configured; disabled (501)
@@ -52,8 +78,8 @@ These are documented so operators can make informed decisions:
 - **Per-path token policies** are now enforced on the KV API. A token carries
   policies (built-ins `root`/`owner`/`admin`, `developer`, `reader`/`default`,
   or inline `"read,list,update secret/app/*"` rules), and every KV read/write/
-  delete/destroy/list is checked against them. `token/create` restricts a child
-  token's policies to a subset of the parent's, preventing privilege escalation.
+  delete/destroy/list is checked against them. `token/create` restricts what a
+  child token may hold, preventing privilege escalation.
 - **TOTP 2FA** (RFC 6238) with single-use backup codes; login enforces the
   second factor for enrolled accounts. The TOTP seed is stored encrypted.
 - **Web session uses an httpOnly, `SameSite=Strict` cookie** set by the server

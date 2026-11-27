@@ -9,7 +9,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::common::{require_auth, AppState};
+use crate::api::common::{require_auth, secret_target, AppState};
+use crate::auth::policy::Capability;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -20,6 +21,10 @@ fn gcp_error(code: u16, message: &str, status: &str) -> Response {
         Json(json!({ "error": { "code": code, "message": message, "status": status } })),
     )
         .into_response()
+}
+
+fn permission_denied() -> Response {
+    gcp_error(403, "Not authorized", "PERMISSION_DENIED")
 }
 
 fn not_found(name: &str) -> Response {
@@ -45,8 +50,11 @@ pub async fn list_secrets(
     Path(project): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return gcp_error(403, "Not authorized", "PERMISSION_DENIED");
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return permission_denied();
+    };
+    if !who.can(Capability::List, &secret_target("/", "")) {
+        return permission_denied();
     }
 
     match state.store.list(state.default_env_id, "/").await {
@@ -81,14 +89,17 @@ pub async fn create_secret(
     Query(q): Query<CreateSecretQuery>,
     Json(_body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return gcp_error(403, "Not authorized", "PERMISSION_DENIED");
-    }
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return permission_denied();
+    };
 
     let name = match q.secret_id {
         Some(s) => s,
         None => return gcp_error(400, "secretId query parameter required", "INVALID_ARGUMENT"),
     };
+    if !who.can(Capability::Update, &secret_target("/", &name)) {
+        return permission_denied();
+    }
 
     // Store a sentinel placeholder — the real value arrives via addVersion.
     // value_type="gcp-placeholder" guards against serving this version via :access.
@@ -125,12 +136,15 @@ pub async fn post_action(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return gcp_error(403, "Not authorized", "PERMISSION_DENIED");
-    }
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return permission_denied();
+    };
 
     if action.ends_with(":addVersion") {
         let secret = action.trim_end_matches(":addVersion").to_string();
+        if !who.can(Capability::Update, &secret_target("/", &secret)) {
+            return permission_denied();
+        }
         add_version(state, project, secret, body).await
     } else {
         gcp_error(400, "Unknown action", "INVALID_ARGUMENT")
@@ -181,11 +195,14 @@ pub async fn get_action(
     Path((project, action)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return gcp_error(403, "Not authorized", "PERMISSION_DENIED");
-    }
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return permission_denied();
+    };
 
     if let Some((secret, version_part)) = action.split_once("/versions/") {
+        if !who.can(Capability::Read, &secret_target("/", secret)) {
+            return permission_denied();
+        }
         let version_str = version_part.trim_end_matches(":access");
         let version: Option<i32> = if version_str == "latest" {
             None
@@ -227,6 +244,9 @@ pub async fn get_action(
 
     // Metadata request
     let secret = &action;
+    if !who.can(Capability::Read, &secret_target("/", secret)) {
+        return permission_denied();
+    }
     match state.store.get(state.default_env_id, "/", secret, None).await {
         Ok(sv) => (StatusCode::OK, Json(json!({
             "name": secret_resource(&project, secret),
@@ -244,11 +264,14 @@ pub async fn delete_action(
     Path((_project, action)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if require_auth(&state, &headers).await.is_err() {
-        return gcp_error(403, "Not authorized", "PERMISSION_DENIED");
-    }
+    let Ok(who) = require_auth(&state, &headers).await else {
+        return permission_denied();
+    };
 
     let secret = &action;
+    if !who.can(Capability::Delete, &secret_target("/", secret)) {
+        return permission_denied();
+    }
     match state
         .store
         .get(state.default_env_id, "/", secret, None)
