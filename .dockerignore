@@ -1,0 +1,11 @@
+.git
+.claude
+target
+web/node_modules
+web/dist
+*.env
+.env
+config.toml
+*.db
+*.db-shm
+*.db-wal

@@ -47,7 +47,8 @@ fn name_to_path_name(full_name: &str) -> (String, String) {
     match full_name.rfind('/') {
         None => ("/".to_string(), full_name.to_string()),
         Some(pos) => {
-            let path = format!("/{}", &full_name[..pos]);
+            // Folders end in `/`, as the Vault shim stores them, so both see the same secret.
+            let path = format!("/{}/", full_name[..pos].trim_matches('/'));
             let name = full_name[pos + 1..].to_string();
             (path, name)
         }
@@ -564,11 +565,7 @@ async fn list_secrets(state: AppState, body: Value) -> Response {
             let mut all: Vec<Value> = secrets
                 .iter()
                 .map(|s| {
-                    let full_name = if s.path == "/" {
-                        s.name.clone()
-                    } else {
-                        format!("{}/{}", s.path.trim_start_matches('/'), s.name)
-                    };
+                    let full_name = format!("{}{}", s.path.trim_start_matches('/'), s.name);
                     json!({
                         "ARN": arn(&full_name),
                         "Name": full_name,

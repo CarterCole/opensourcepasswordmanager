@@ -10,6 +10,21 @@ use axum::{
 static WEB_DIR: include_dir::Dir<'static> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/web/dist");
 
+/// `/ui/` itself: nesting the UI router at `/ui` does not match the trailing slash.
+pub async fn index() -> axum::response::Response {
+    #[cfg(feature = "embed-ui")]
+    {
+        ui_handler(Uri::from_static("/")).await
+    }
+    #[cfg(not(feature = "embed-ui"))]
+    {
+        axum::response::IntoResponse::into_response((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Build with --features embed-ui to serve the UI",
+        ))
+    }
+}
+
 pub fn serve_ui() -> axum::Router {
     #[cfg(feature = "embed-ui")]
     {

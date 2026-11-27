@@ -1,18 +1,24 @@
-version: "3.9"
+# secretd + PostgreSQL. There are no default credentials: supply them from an env
+# file kept outside the repo (see "With Docker Compose" in README.md):
+#
+#   docker compose --env-file ~/.config/secretd/secretd.env up -d --build
+#
+# secretd listens on loopback only. Put TLS in front of it for remote access.
+name: secretd
 
 services:
   secretd:
     build: .
+    image: secretd:local
     ports:
-      - "8200:8200"
+      - "127.0.0.1:8200:8200"
     environment:
-      DATABASE_URL: postgres://secretd:secretd@postgres:5432/secretd
+      DATABASE_URL: postgres://secretd:${POSTGRES_PASSWORD:?}@postgres:5432/secretd
       SECRETD_LISTEN: "0.0.0.0:8200"
-      SECRETD_DEV_ROOT_TOKEN: "dev-root-token"
-      # Generate with: openssl rand -base64 32
-      SECRETD_KEK_ID: "00000000-0000-0000-0000-000000000001"
-      SECRETD_KEK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-      SECRETD_JWT_SECRET: "change-me-in-production"
+      SECRETD_AUTH_EMAIL: "true"
+      SECRETD_KEK_ID: ${SECRETD_KEK_ID:?}
+      SECRETD_KEK: ${SECRETD_KEK:?}
+      SECRETD_JWT_SECRET: ${SECRETD_JWT_SECRET:?}
     depends_on:
       postgres:
         condition: service_healthy
@@ -22,7 +28,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: secretd
-      POSTGRES_PASSWORD: secretd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: secretd
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -33,14 +39,5 @@ services:
       retries: 5
     restart: unless-stopped
 
-  # Optional: Redis cache layer
-  redis:
-    image: redis:7-alpine
-    profiles: ["redis"]
-    volumes:
-      - redis_data:/data
-    restart: unless-stopped
-
 volumes:
   postgres_data:
-  redis_data:

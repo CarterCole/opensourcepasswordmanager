@@ -18,6 +18,15 @@ pub trait SecretBackend: Send + Sync {
 
     async fn update_secret(&self, secret_id: Uuid, input: WriteSecret) -> Result<SecretValue>;
 
+    /// Look up a secret whatever state its versions are in, so a secret whose latest
+    /// version is deleted or destroyed can still be managed and written to.
+    /// `NotFound` if there is no live secret with that name.
+    async fn find_secret(&self, environment_id: Uuid, path: &str, name: &str)
+        -> Result<SecretMeta>;
+
+    /// Permanently remove a secret, all its versions and their data keys.
+    async fn purge_secret(&self, secret_id: Uuid) -> Result<()>;
+
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> Result<Vec<SecretMeta>>;
 
     async fn get_secret_meta(&self, secret_id: Uuid) -> Result<SecretMeta>;

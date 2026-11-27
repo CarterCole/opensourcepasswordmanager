@@ -49,7 +49,7 @@ closed** — it will refuse to start without a strong signing secret.
 # Required
 export SECRETD_JWT_SECRET="$(openssl rand -base64 48)"   # >= 32 chars
 export SECRETD_KEK="$(openssl rand -base64 32)"           # 32-byte master key
-export SECRETD_KEK_ID="$(secretd generate-kek | ...)"     # see `secretd generate-kek`
+export SECRETD_KEK_ID="$(uuidgen)"                        # names the key; keep it with the key
 export DATABASE_URL="postgres://secretd:secretd@localhost/secretd"
 
 # Optional
@@ -61,6 +61,45 @@ cargo run --release --features embed-ui
 
 See [`config.example.toml`](config.example.toml) for the full list. Run behind
 TLS (a reverse proxy is fine).
+
+Generate the KEK and its id once and keep them: secrets can only be read with the
+same pair.
+
+### With Docker Compose
+
+[`docker-compose.yml`](docker-compose.yml) runs secretd (with the web UI) and
+PostgreSQL. It has no default credentials, so put them in an env file outside the repo:
+
+```bash
+mkdir -p ~/.config/secretd && (umask 077; cat > ~/.config/secretd/secretd.env <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 32)
+SECRETD_KEK_ID=$(uuidgen)
+SECRETD_KEK=$(openssl rand -base64 32)
+SECRETD_JWT_SECRET=$(openssl rand -hex 48)
+EOF
+)
+```
+
+```bash
+docker compose --env-file ~/.config/secretd/secretd.env up -d --build
+```
+
+Back up that file: without the KEK the database cannot be decrypted. secretd listens on
+`127.0.0.1:8200`; put TLS in front of it for remote access (for example
+`tailscale serve --bg --https=8200 http://127.0.0.1:8200`).
+
+The first account registered becomes the owner and registration then closes, so
+create it before exposing the server. Log in with it, then create a long-lived API key
+to use as your Vault token or web UI token:
+
+```bash
+curl -X POST http://127.0.0.1:8200/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"<password>"}'
+curl -X POST http://127.0.0.1:8200/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"provider":"email","email":"you@example.com","password":"<password>"}'
+curl -X POST http://127.0.0.1:8200/api/v1/keys -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token from login>' -d '{"name":"owner","role":"owner"}'
+```
 
 ### Sign in with Kith
 
@@ -141,6 +180,8 @@ AWS_ENDPOINT_URL=http://localhost:8200 \
 
 ```bash
 cargo test          # unit + wire-compat integration tests
+# also test against PostgreSQL (a database the tests may write to):
+SECRETD_TEST_DATABASE_URL=postgres://user:pass@localhost/db cargo test
 cargo run           # start the server (set env vars first)
 cd web && npm run dev
 ```

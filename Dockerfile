@@ -1,5 +1,14 @@
+# ── Web UI stage ──────────────────────────────────────────────────────────────
+FROM node:22-slim AS web
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 # ── Build stage ───────────────────────────────────────────────────────────────
-FROM rust:1.90-slim AS builder
+FROM rust:1.90-slim-bookworm AS builder
 
 # perl (full modules incl. FindBin) and make are needed to build vendored
 # OpenSSL (pulled in by the openssl crate); gcc ships in the rust image.
@@ -9,8 +18,9 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 COPY . .
+COPY --from=web /web/dist web/dist
 
-RUN cargo build --release --bin secretd
+RUN cargo build --release --bin secretd --features embed-ui
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim

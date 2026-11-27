@@ -24,7 +24,7 @@ The server **fails closed** and will refuse to start without a strong secret:
 | Variable | Requirement |
 |----------|-------------|
 | `SECRETD_JWT_SECRET` | **Required.** ≥ 32 chars, not the example value. Generate with `openssl rand -base64 48`. Anyone who knows this can forge sessions. |
-| `SECRETD_KEK` / `SECRETD_KEK_ID` | **Required.** 32-byte base64 master key. Generate with `secretd generate-kek`. Loss of the KEK means loss of all secrets. |
+| `SECRETD_KEK` / `SECRETD_KEK_ID` | **Required.** 32-byte base64 master key. Generate with `openssl rand -base64 32` (key) and `uuidgen` (id). Loss of the KEK means loss of all secrets. |
 | `SECRETD_DEV_ROOT_TOKEN` | **Optional, dev only.** A master bypass token. Leave **unset** in production — there is no default. |
 
 Run the server behind TLS (a reverse proxy is fine); it does not terminate TLS

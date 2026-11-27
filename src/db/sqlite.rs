@@ -184,7 +184,7 @@ impl SecretBackend for SqliteBackend {
                         sv.created_at as v_ca, sv.created_by, sv.deleted_at as v_da, sv.destroyed_at,
                         dk.encrypted_dek
                  FROM secrets s
-                 JOIN secret_versions sv ON sv.secret_id = s.id AND sv.deleted_at IS NULL AND sv.destroyed_at IS NULL
+                 JOIN secret_versions sv ON sv.secret_id = s.id
                  JOIN data_encryption_keys dk ON dk.id = sv.dek_id
                  WHERE s.environment_id = ? AND s.path = ? AND s.name = ? AND s.deleted_at IS NULL
                  ORDER BY sv.version_num DESC LIMIT 1",
@@ -194,6 +194,10 @@ impl SecretBackend for SqliteBackend {
         };
 
         let row = row.ok_or(DbError::NotFound)?;
+        // A deleted or destroyed latest version must not expose an older one.
+        if get_opt_ts(&row, "v_da").is_some() || get_opt_ts(&row, "destroyed_at").is_some() {
+            return Err(DbError::NotFound);
+        }
 
         let ct: Vec<u8> = row.try_get("encrypted_value").map_err(DbError::Sqlx)?;
         let nonce: Vec<u8> = row.try_get("nonce").map_err(DbError::Sqlx)?;
@@ -322,14 +326,66 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    async fn find_secret(
+        &self,
+        environment_id: Uuid,
+        path: &str,
+        name: &str,
+    ) -> Result<SecretMeta> {
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM secrets
+             WHERE environment_id = ? AND path = ? AND name = ? AND deleted_at IS NULL",
+        )
+        .bind(environment_id.to_string())
+        .bind(path)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(DbError::Sqlx)?
+        .ok_or(DbError::NotFound)?;
+        self.get_secret_meta(Uuid::parse_str(&id).map_err(|e| DbError::Invalid(e.to_string()))?)
+            .await
+    }
+
+    async fn purge_secret(&self, secret_id: Uuid) -> Result<()> {
+        let id = secret_id.to_string();
+        let mut tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
+        let dek_ids: Vec<String> =
+            sqlx::query_scalar("SELECT dek_id FROM secret_versions WHERE secret_id = ?")
+                .bind(&id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(DbError::Sqlx)?;
+        for sql in [
+            "DELETE FROM secret_labels WHERE secret_id = ?",
+            "DELETE FROM secret_versions WHERE secret_id = ?",
+            "DELETE FROM secrets WHERE id = ?",
+        ] {
+            sqlx::query(sql)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::Sqlx)?;
+        }
+        for dek_id in dek_ids {
+            sqlx::query("DELETE FROM data_encryption_keys WHERE id = ?")
+                .bind(dek_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::Sqlx)?;
+        }
+        tx.commit().await.map_err(DbError::Sqlx)?;
+        Ok(())
+    }
+
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> Result<Vec<SecretMeta>> {
         let rows = sqlx::query(
             "SELECT s.id, s.name, s.path, s.tags, s.created_at, s.updated_at, s.deleted_at,
                     COALESCE(MAX(sv.version_num), 0) as cur_ver
              FROM secrets s
              LEFT JOIN secret_versions sv ON sv.secret_id = s.id AND sv.deleted_at IS NULL
-             WHERE s.environment_id = ? AND s.path = ? AND s.deleted_at IS NULL
-             GROUP BY s.id ORDER BY s.name",
+             WHERE s.environment_id = ? AND instr(s.path, ?) = 1 AND s.deleted_at IS NULL
+             GROUP BY s.id ORDER BY s.path, s.name",
         )
         .bind(environment_id.to_string())
         .bind(path)

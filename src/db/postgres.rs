@@ -1,7 +1,7 @@
 //! PostgreSQL backend implementation.
 use crate::db::{models::*, DbError, EncryptResult, Result, SecretBackend};
 use async_trait::async_trait;
-use sqlx::{Pool, Postgres, Row};
+use sqlx::{Pool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 type EncryptFn = dyn Fn(&[u8]) -> anyhow::Result<EncryptResult> + Send + Sync;
@@ -83,6 +83,18 @@ impl PostgresBackend {
     }
 }
 
+/// Record the KEK id a data key was wrapped with. `data_encryption_keys` has a
+/// foreign key to `kek_versions`; the key material itself is never stored.
+async fn register_kek(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO kek_versions (id, provider) VALUES ($1, 'local') ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl SecretBackend for PostgresBackend {
     async fn create_secret(&self, input: WriteSecret) -> Result<SecretValue> {
@@ -116,6 +128,8 @@ impl SecretBackend for PostgresBackend {
         let secret = Self::row_to_secret(&secret_row);
 
         let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
+
+        register_kek(&mut tx, enc.kek_version_id).await?;
 
         sqlx::query(
             "INSERT INTO data_encryption_keys (id, kek_version_id, encrypted_dek)
@@ -200,7 +214,7 @@ impl SecretBackend for PostgresBackend {
                 "SELECT id, secret_id, version_num, dek_id, encrypted_value, nonce,
                         value_type, created_at, created_by, deleted_at, destroyed_at
                  FROM secret_versions
-                 WHERE secret_id = $1 AND destroyed_at IS NULL
+                 WHERE secret_id = $1
                  ORDER BY version_num DESC LIMIT 1",
             )
             .bind(secret.id)
@@ -210,7 +224,7 @@ impl SecretBackend for PostgresBackend {
         };
 
         let sv = Self::row_to_version(&version_row);
-        if sv.deleted_at.is_some() {
+        if sv.deleted_at.is_some() || sv.destroyed_at.is_some() {
             return Err(DbError::NotFound);
         }
 
@@ -258,6 +272,8 @@ impl SecretBackend for PostgresBackend {
         }
 
         let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
+
+        register_kek(&mut tx, enc.kek_version_id).await?;
 
         sqlx::query(
             "INSERT INTO data_encryption_keys (id, kek_version_id, encrypted_dek)
@@ -316,6 +332,45 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    async fn find_secret(
+        &self,
+        environment_id: Uuid,
+        path: &str,
+        name: &str,
+    ) -> Result<SecretMeta> {
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM secrets
+             WHERE environment_id = $1 AND path = $2 AND name = $3 AND deleted_at IS NULL",
+        )
+        .bind(environment_id)
+        .bind(path)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        self.get_secret_meta(id).await
+    }
+
+    async fn purge_secret(&self, secret_id: Uuid) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let dek_ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT dek_id FROM secret_versions WHERE secret_id = $1")
+                .bind(secret_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        // Versions and labels go with the secret (ON DELETE CASCADE).
+        sqlx::query("DELETE FROM secrets WHERE id = $1")
+            .bind(secret_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM data_encryption_keys WHERE id = ANY($1)")
+            .bind(&dek_ids)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> Result<Vec<SecretMeta>> {
         let rows = sqlx::query(
             "SELECT s.id, s.name, s.path, s.created_at, s.updated_at, s.deleted_at,
@@ -323,11 +378,11 @@ impl SecretBackend for PostgresBackend {
              FROM secrets s
              LEFT JOIN secret_versions sv
                ON sv.secret_id = s.id AND sv.destroyed_at IS NULL
-             WHERE s.environment_id = $1 AND s.path LIKE $2 AND s.deleted_at IS NULL
+             WHERE s.environment_id = $1 AND starts_with(s.path, $2) AND s.deleted_at IS NULL
              GROUP BY s.id ORDER BY s.path, s.name",
         )
         .bind(environment_id)
-        .bind(format!("{}%", path))
+        .bind(path)
         .fetch_all(&self.pool)
         .await?;
 

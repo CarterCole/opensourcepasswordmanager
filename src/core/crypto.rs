@@ -36,7 +36,7 @@ impl CryptoEngine {
         Ok(Self { kek_id, kek })
     }
 
-    /// Generate a random KEK. Used by `secretd generate-kek`.
+    /// Generate a random KEK and an id for it.
     pub fn generate_kek() -> (Uuid, [u8; 32]) {
         use rand::RngCore;
         let id = Uuid::new_v4();

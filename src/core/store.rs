@@ -32,16 +32,12 @@ impl SecretStore {
         actor_id: Option<Uuid>,
     ) -> anyhow::Result<SecretValue> {
         // Check if secret already exists — if so, update
-        match self
-            .backend
-            .get_secret(environment_id, path, name, None)
-            .await
-        {
+        match self.backend.find_secret(environment_id, path, name).await {
             Ok(existing) => {
                 let result = self
                     .backend
                     .update_secret(
-                        existing.secret.id,
+                        existing.id,
                         WriteSecret {
                             environment_id,
                             name: name.to_string(),
@@ -87,6 +83,19 @@ impl SecretStore {
             .backend
             .get_secret(environment_id, path, name, version)
             .await?)
+    }
+
+    pub async fn find(
+        &self,
+        environment_id: Uuid,
+        path: &str,
+        name: &str,
+    ) -> anyhow::Result<SecretMeta> {
+        Ok(self.backend.find_secret(environment_id, path, name).await?)
+    }
+
+    pub async fn purge(&self, secret_id: Uuid) -> anyhow::Result<()> {
+        Ok(self.backend.purge_secret(secret_id).await?)
     }
 
     pub async fn list(&self, environment_id: Uuid, path: &str) -> anyhow::Result<Vec<SecretMeta>> {

@@ -12,7 +12,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 // Helper: map secret path from Vault convention ("/mount/data/foo/bar") to DB (env, path, name)
@@ -480,16 +480,12 @@ pub async fn kv_delete_versions(
         Err(r) => return r,
     };
     let (folder, name) = split_kv_path(&secret_path);
-    let sv = match state.store.get(env_id, &folder, &name, None).await {
+    let sv = match state.store.find(env_id, &folder, &name).await {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
-    if let Err(e) = state
-        .db
-        .soft_delete_versions(sv.secret.id, &req.versions)
-        .await
-    {
+    if let Err(e) = state.db.soft_delete_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
@@ -508,16 +504,12 @@ pub async fn kv_undelete_versions(
         Err(r) => return r,
     };
     let (folder, name) = split_kv_path(&secret_path);
-    let sv = match state.store.get(env_id, &folder, &name, None).await {
+    let sv = match state.store.find(env_id, &folder, &name).await {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
-    if let Err(e) = state
-        .db
-        .undelete_versions(sv.secret.id, &req.versions)
-        .await
-    {
+    if let Err(e) = state.db.undelete_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
@@ -536,12 +528,12 @@ pub async fn kv_destroy_versions(
         Err(r) => return r,
     };
     let (folder, name) = split_kv_path(&secret_path);
-    let sv = match state.store.get(env_id, &folder, &name, None).await {
+    let sv = match state.store.find(env_id, &folder, &name).await {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
-    if let Err(e) = state.db.destroy_versions(sv.secret.id, &req.versions).await {
+    if let Err(e) = state.db.destroy_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
@@ -559,13 +551,13 @@ pub async fn kv_read_metadata(
         Err(r) => return r,
     };
     let (folder, name) = split_kv_path(&secret_path);
-    let sv = match state.store.get(env_id, &folder, &name, None).await {
+    let sv = match state.store.find(env_id, &folder, &name).await {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
 
-    let all_versions = match state.db.get_versions(sv.secret.id).await {
+    let all_versions = match state.db.get_versions(sv.id).await {
         Ok(v) => v,
         Err(e) => return VaultError::internal(e.to_string()),
     };
@@ -597,13 +589,13 @@ pub async fn kv_read_metadata(
 
     Json(VaultResponse::kv(KvMetadataResponse {
         cas_required: false,
-        created_time: sv.secret.created_at,
+        created_time: sv.created_at,
         current_version: current,
         custom_metadata: None,
         delete_version_after: "0s".into(),
         max_versions: 0,
         oldest_version: oldest,
-        updated_time: sv.secret.updated_at,
+        updated_time: sv.updated_at,
         versions: versions_map,
     }))
     .into_response()
@@ -630,12 +622,12 @@ pub async fn kv_list(
     // GET ?list=true → folder listing; GET without list param → version metadata for a secret
     if q.list.as_deref() != Some("true") {
         let (folder, name) = split_kv_path(&secret_path);
-        let sv = match state.store.get(env_id, &folder, &name, None).await {
+        let sv = match state.store.find(env_id, &folder, &name).await {
             Ok(v) => v,
             Err(e) if is_not_found(&e) => return VaultError::not_found(),
             Err(e) => return VaultError::internal(e.to_string()),
         };
-        let all_versions = match state.db.get_versions(sv.secret.id).await {
+        let all_versions = match state.db.get_versions(sv.id).await {
             Ok(v) => v,
             Err(e) => return VaultError::internal(e.to_string()),
         };
@@ -664,13 +656,13 @@ pub async fn kv_list(
             .unwrap_or(0);
         return Json(VaultResponse::kv(KvMetadataResponse {
             cas_required: false,
-            created_time: sv.secret.created_at,
+            created_time: sv.created_at,
             current_version: current,
             custom_metadata: None,
             delete_version_after: "0s".into(),
             max_versions: 0,
             oldest_version: oldest,
-            updated_time: sv.secret.updated_at,
+            updated_time: sv.updated_at,
             versions: versions_map,
         }))
         .into_response();
@@ -682,14 +674,7 @@ pub async fn kv_list(
         format!("/{}/", secret_path.trim_matches('/'))
     };
 
-    let items = match state.store.list(env_id, &base_path).await {
-        Ok(v) => v,
-        Err(e) => return VaultError::internal(e.to_string()),
-    };
-
-    let keys: Vec<String> = items.iter().map(|m| m.name.clone()).collect();
-
-    Json(VaultResponse::kv(ListData { keys })).into_response()
+    list_folder(&state, env_id, &base_path).await
 }
 
 // ── KV v2: GET /v1/{mount}/metadata (list at root, no path segment) ──────────
@@ -705,13 +690,7 @@ pub async fn kv_list_root(
         Err(r) => return r,
     };
 
-    let items = match state.store.list(env_id, "/").await {
-        Ok(v) => v,
-        Err(e) => return VaultError::internal(e.to_string()),
-    };
-
-    let keys: Vec<String> = items.iter().map(|m| m.name.clone()).collect();
-    Json(VaultResponse::kv(ListData { keys })).into_response()
+    list_folder(&state, env_id, "/").await
 }
 
 // ── DELETE /v1/{mount}/metadata/{path} (delete all versions permanently) ─────
@@ -726,12 +705,12 @@ pub async fn kv_delete_all(
         Err(r) => return r,
     };
     let (folder, name) = split_kv_path(&secret_path);
-    let sv = match state.store.get(env_id, &folder, &name, None).await {
+    let sv = match state.store.find(env_id, &folder, &name).await {
         Ok(v) => v,
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
-    if let Err(e) = state.store.delete(sv.secret.id).await {
+    if let Err(e) = state.store.purge(sv.id).await {
         return VaultError::internal(e.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
@@ -766,6 +745,29 @@ async fn resolve_env(
         ));
     }
     Ok(state.default_env_id)
+}
+
+/// Vault-style listing of one folder: its secrets by name, and each sub-folder once
+/// with a trailing slash. `base` starts and ends with `/`.
+async fn list_folder(state: &VaultState, env_id: Uuid, base: &str) -> Response {
+    let items = match state.store.list(env_id, base).await {
+        Ok(v) => v,
+        Err(e) => return VaultError::internal(e.to_string()),
+    };
+    let keys: BTreeSet<String> = items
+        .iter()
+        .filter_map(|m| {
+            let rest = m.path.strip_prefix(base)?;
+            Some(match rest.split_once('/') {
+                Some((folder, _)) => format!("{folder}/"),
+                None => m.name.clone(),
+            })
+        })
+        .collect();
+    Json(VaultResponse::kv(ListData {
+        keys: keys.into_iter().collect(),
+    }))
+    .into_response()
 }
 
 fn is_not_found(e: &anyhow::Error) -> bool {

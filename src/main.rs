@@ -130,6 +130,7 @@ async fn main() -> Result<()> {
             api::bitwarden::bitwarden_router(app_state.clone()),
         )
         .nest("/ui", ui::serve_ui())
+        .route("/ui/", axum::routing::get(ui::index))
         .route("/", axum::routing::get(home))
         .fallback(not_found);
 

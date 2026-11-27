@@ -166,15 +166,38 @@ impl SecretBackend for MemBackend {
         })
     }
 
+    async fn find_secret(
+        &self,
+        environment_id: Uuid,
+        path: &str,
+        name: &str,
+    ) -> DbResult<SecretMeta> {
+        let id = {
+            let store = self.inner.lock().unwrap();
+            let key = (environment_id, path.to_string(), name.to_string());
+            let (secret, _) = store.secrets.get(&key).ok_or(DbError::NotFound)?;
+            if secret.deleted_at.is_some() {
+                return Err(DbError::NotFound);
+            }
+            secret.id
+        };
+        self.get_secret_meta(id).await
+    }
+
+    async fn purge_secret(&self, secret_id: Uuid) -> DbResult<()> {
+        let mut store = self.inner.lock().unwrap();
+        let key = store.by_id.remove(&secret_id).ok_or(DbError::NotFound)?;
+        store.secrets.remove(&key);
+        Ok(())
+    }
+
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> DbResult<Vec<SecretMeta>> {
         let store = self.inner.lock().unwrap();
         let metas: Vec<SecretMeta> = store
             .secrets
             .iter()
             .filter(|((eid, spath, _), (secret, _))| {
-                *eid == environment_id
-                    && (path == "/" || spath == path)
-                    && secret.deleted_at.is_none()
+                *eid == environment_id && spath.starts_with(path) && secret.deleted_at.is_none()
             })
             .map(|(_, (secret, versions))| {
                 let current = versions.iter().map(|v| v.version_num).max().unwrap_or(0);

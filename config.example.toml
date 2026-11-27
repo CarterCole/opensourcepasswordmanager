@@ -48,7 +48,7 @@ url = "redis://localhost:6379"
 key_prefix = "secretd:"
 
 [crypto]
-# Run `secretd generate-kek` to generate these values
-kek_id = "<uuid from: secretd generate-kek>"
+# Generate once and keep both: secrets can only be read with the same pair.
+kek_id = "<uuidgen>"
 # 32-byte key, base64-encoded — generate with: openssl rand -base64 32
 kek = "<openssl rand -base64 32>"
