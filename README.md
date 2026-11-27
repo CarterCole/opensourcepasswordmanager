@@ -210,6 +210,11 @@ hour by default), at most 32 days, and never past the end of the session or the 
 of the API key that created it. It also stops working as soon as that user is
 deactivated or that API key is revoked.
 
+On the Vault API, permanently deleting a secret and all its versions
+(`vault kv metadata delete`) needs `destroy`; an ordinary delete is recoverable and needs
+`delete`. Creating and deleting namespaces needs `owner` or `admin`; listing and reading
+them needs `reader`, `developer` or higher (path rules do not grant it).
+
 `auth/token/create` never widens access: a token that is not `owner` or `admin` can hand
 on only policies it holds. Asking for anything else yields `default` if the parent can
 already read everything, and `deny` otherwise.
