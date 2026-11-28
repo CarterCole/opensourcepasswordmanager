@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::common::{require_auth, secret_target, AppState};
+use crate::api::common::{require_auth, secret_target, AppState, Principal};
 use crate::auth::policy::Capability;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -29,6 +29,22 @@ fn permission_denied() -> Response {
 
 fn not_found(name: &str) -> Response {
     gcp_error(404, &format!("Secret [{name}] not found."), "NOT_FOUND")
+}
+
+/// What the audit log calls a secret: its stored folder and name, as the Vault
+/// API records it. GCP secrets all live in the root folder, so `/<name>`.
+fn resource(name: &str) -> String {
+    format!("/{name}")
+}
+
+/// Audit metadata for the operation `op`. Never holds a secret value.
+fn audit_meta(op: &str) -> Value {
+    json!({ "api": "gcp", "op": op })
+}
+
+/// Audit metadata for an operation that returned or stored version `version`.
+fn audit_meta_version(op: &str, version: i32) -> Value {
+    json!({ "api": "gcp", "op": op, "version": version })
 }
 
 fn rfc3339_now() -> String {
@@ -64,6 +80,9 @@ pub async fn list_secrets(
                 "replication": {"automatic": {}},
                 "createTime": s.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             })).collect();
+            state
+                .audit(&who, "secret.list", "/", audit_meta("ListSecrets"))
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({ "secrets": list, "nextPageToken": "" })),
@@ -115,15 +134,25 @@ pub async fn create_secret(
         )
         .await
     {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({
-                "name": secret_resource(&project, &name),
-                "replication": {"automatic": {}},
-                "createTime": rfc3339_now(),
-            })),
-        )
-            .into_response(),
+        Ok(sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&name),
+                    audit_meta_version("CreateSecret", sv.version.version_num),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "name": secret_resource(&project, &name),
+                    "replication": {"automatic": {}},
+                    "createTime": rfc3339_now(),
+                })),
+            )
+                .into_response()
+        }
         Err(e) => gcp_error(500, &e.to_string(), "INTERNAL"),
     }
 }
@@ -145,13 +174,19 @@ pub async fn post_action(
         if !who.can(Capability::Update, &secret_target("/", &secret)) {
             return permission_denied();
         }
-        add_version(state, project, secret, body).await
+        add_version(state, &who, project, secret, body).await
     } else {
         gcp_error(400, "Unknown action", "INVALID_ARGUMENT")
     }
 }
 
-async fn add_version(state: AppState, project: String, secret: String, body: Value) -> Response {
+async fn add_version(
+    state: AppState,
+    who: &Principal,
+    project: String,
+    secret: String,
+    body: Value,
+) -> Response {
     let data_b64 = body
         .get("payload")
         .and_then(|p| p.get("data"))
@@ -175,15 +210,25 @@ async fn add_version(state: AppState, project: String, secret: String, body: Val
         )
         .await
     {
-        Ok(sv) => (
-            StatusCode::OK,
-            Json(json!({
-                "name": version_resource(&project, &secret, sv.version.version_num),
-                "state": "ENABLED",
-                "createTime": rfc3339_now(),
-            })),
-        )
-            .into_response(),
+        Ok(sv) => {
+            state
+                .audit(
+                    who,
+                    "secret.write",
+                    &resource(&secret),
+                    audit_meta_version("AddSecretVersion", sv.version.version_num),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "name": version_resource(&project, &secret, sv.version.version_num),
+                    "state": "ENABLED",
+                    "createTime": rfc3339_now(),
+                })),
+            )
+                .into_response()
+        }
         Err(e) => gcp_error(500, &e.to_string(), "INTERNAL"),
     }
 }
@@ -229,6 +274,20 @@ pub async fn get_action(
                 }
                 let encoded = B64.encode(&sv.plaintext);
                 let ver_num = sv.version.version_num;
+                // Either form of the path returns the value, so either is a read.
+                let op = if version_part.ends_with(":access") {
+                    "AccessSecretVersion"
+                } else {
+                    "GetSecretVersion"
+                };
+                state
+                    .audit(
+                        &who,
+                        "secret.read",
+                        &resource(secret),
+                        audit_meta_version(op, ver_num),
+                    )
+                    .await;
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -247,12 +306,26 @@ pub async fn get_action(
     if !who.can(Capability::Read, &secret_target("/", secret)) {
         return permission_denied();
     }
-    match state.store.get(state.default_env_id, "/", secret, None).await {
-        Ok(sv) => (StatusCode::OK, Json(json!({
-            "name": secret_resource(&project, secret),
-            "replication": {"automatic": {}},
-            "createTime": sv.secret.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        }))).into_response(),
+    match state
+        .store
+        .get(state.default_env_id, "/", secret, None)
+        .await
+    {
+        Ok(sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.describe",
+                    &resource(secret),
+                    audit_meta("GetSecret"),
+                )
+                .await;
+            (StatusCode::OK, Json(json!({
+                "name": secret_resource(&project, secret),
+                "replication": {"automatic": {}},
+                "createTime": sv.secret.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            }))).into_response()
+        }
         Err(_) => not_found(secret),
     }
 }
@@ -278,7 +351,16 @@ pub async fn delete_action(
         .await
     {
         Ok(sv) => {
-            let _ = state.store.delete(sv.secret.id).await;
+            if state.store.delete(sv.secret.id).await.is_ok() {
+                state
+                    .audit(
+                        &who,
+                        "secret.delete",
+                        &resource(secret),
+                        audit_meta("DeleteSecret"),
+                    )
+                    .await;
+            }
             (StatusCode::OK, Json(json!({}))).into_response()
         }
         Err(_) => not_found(secret),

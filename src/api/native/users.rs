@@ -10,7 +10,46 @@ use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::api::native::audit::{self, Actor, Target};
 use crate::api::native::router::NativeState;
+use crate::auth::Claims;
+
+fn forbidden(msg: &str) -> axum::response::Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+}
+
+fn internal(e: impl ToString) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": e.to_string()})),
+    )
+        .into_response()
+}
+
+/// True if the caller is an owner. Only an owner may hand out, take away or switch
+/// off the owner role: otherwise an `admin` could simply promote themselves.
+pub(super) fn is_owner(claims: &Claims) -> bool {
+    claims.roles.iter().any(|r| r == "owner")
+}
+
+async fn holds_owner(pool: &sqlx::PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM role_assignments ra JOIN roles r ON r.id = ra.role_id
+                        WHERE ra.user_id = $1 AND r.name = 'owner')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The organization this API administers ("the first one", until multi-org lands).
+async fn first_org(pool: &sqlx::PgPool) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
 
 pub async fn list_users(State(s): State<NativeState>) -> impl IntoResponse {
     let rows = sqlx::query(
@@ -47,15 +86,38 @@ pub async fn list_users(State(s): State<NativeState>) -> impl IntoResponse {
 
 pub async fn deactivate_user(
     State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
+    match holds_owner(&s.pool, id).await {
+        Ok(true) if !is_owner(&claims) => {
+            return forbidden("only an owner can deactivate an owner")
+        }
+        Ok(_) => {}
+        Err(e) => return internal(e),
+    }
     let result = sqlx::query("UPDATE users SET is_active = FALSE WHERE id = $1")
         .bind(id)
         .execute(&s.pool)
         .await;
 
     match result {
-        Ok(r) if r.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(r) if r.rows_affected() == 1 => {
+            audit::record(
+                &s.pool,
+                Uuid::parse_str(&claims.org).ok(),
+                Actor::of(&claims),
+                "user.deactivate",
+                Target {
+                    kind: "user",
+                    id: Some(id),
+                    name: None,
+                },
+                json!({}),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(_) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "user not found"})),
@@ -71,8 +133,12 @@ pub async fn deactivate_user(
 
 pub async fn assign_role(
     State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
     Path((user_id, role_name)): Path<(Uuid, String)>,
 ) -> impl IntoResponse {
+    if role_name == "owner" && !is_owner(&claims) {
+        return forbidden("only an owner can grant the owner role");
+    }
     let role_row = sqlx::query("SELECT id FROM roles WHERE name = $1 AND is_builtin = TRUE")
         .bind(&role_name)
         .fetch_optional(&s.pool)
@@ -97,18 +163,8 @@ pub async fn assign_role(
     };
 
     // Scope to the first org for now
-    let org_row = sqlx::query("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
-        .fetch_optional(&s.pool)
-        .await;
-    let org_id: Uuid = match org_row {
-        Ok(Some(r)) => r.get("id"),
-        _ => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "no org"})),
-            )
-                .into_response()
-        }
+    let Some(org_id) = first_org(&s.pool).await else {
+        return internal("no org");
     };
 
     let result = sqlx::query(
@@ -123,11 +179,73 @@ pub async fn assign_role(
     .await;
 
     match result {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
+        Ok(_) => {
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::of(&claims),
+                "role.assign",
+                Target {
+                    kind: "user",
+                    id: Some(user_id),
+                    name: None,
+                },
+                json!({ "role": role_name }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// DELETE /api/v1/users/:id/roles/:role — take a role away again. Like a grant, it
+/// reaches the user's sessions when they next sign in; deactivate the user to cut
+/// them off at once.
+pub async fn remove_role(
+    State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path((user_id, role_name)): Path<(Uuid, String)>,
+) -> impl IntoResponse {
+    if role_name == "owner" && !is_owner(&claims) {
+        return forbidden("only an owner can remove the owner role");
+    }
+    let Some(org_id) = first_org(&s.pool).await else {
+        return internal("no org");
+    };
+    let result = sqlx::query(
+        "DELETE FROM role_assignments ra USING roles r
+         WHERE r.id = ra.role_id AND r.name = $2 AND r.is_builtin = TRUE
+           AND ra.user_id = $1 AND ra.scope_type = 'org' AND ra.scope_id = $3",
+    )
+    .bind(user_id)
+    .bind(&role_name)
+    .bind(org_id)
+    .execute(&s.pool)
+    .await;
+
+    match result {
+        Ok(r) if r.rows_affected() == 0 => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "the user does not hold that role"})),
         )
             .into_response(),
+        Ok(_) => {
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::of(&claims),
+                "role.remove",
+                Target {
+                    kind: "user",
+                    id: Some(user_id),
+                    name: None,
+                },
+                json!({ "role": role_name }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => internal(e),
     }
 }

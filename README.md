@@ -55,6 +55,8 @@ export DATABASE_URL="postgres://secretd:secretd@localhost/secretd"
 # Optional
 export SECRETD_LISTEN="0.0.0.0:8200"     # default
 # export SECRETD_DEV_ROOT_TOKEN=...      # dev only — leave UNSET in production
+# export SECRETD_CORS_ORIGINS=https://admin.example.com   # other sites allowed to call the
+#                                          API from a browser; none by default
 
 cargo run --release --features embed-ui
 ```
@@ -203,7 +205,9 @@ A user or API key with **no role** can reach no secrets. A user created on first
 OpenID Connect login starts this way, unless a
 [role map](#limit-access-to-your-organization) is set: then each session gets the mapped
 roles and roles assigned here are ignored. Give an API key a `role` when you create it;
-give a user one with `PUT /api/v1/users/{id}/roles/{role}`, then have them sign in again.
+give a user one with `PUT /api/v1/users/{id}/roles/{role}` (and take it back with
+`DELETE` on the same path), then have them sign in again. Only an owner can grant or
+remove `owner`, create an owner API key, or deactivate an owner.
 
 A created token never outlives what made it. Its lifetime is the `ttl` asked for (one
 hour by default), at most 32 days, and never past the end of the session or the expiry
@@ -234,6 +238,21 @@ Also: purging an Azure deleted secret needs `destroy`; the Bitwarden member list
 `owner` or `admin`; AWS GetRandomPassword needs only a valid credential. The AWS, GCP and
 Azure list calls return every secret, so a rule scoped to a subfolder does not allow
 them. The shims serve the root namespace only and refuse tokens from other namespaces.
+
+## Audit log
+
+Every API writes to the `audit_logs` table: who (user, API key or token), what, on which
+secret or account, and when. Secret values are never recorded.
+
+| Recorded | Actions |
+|----------|---------|
+| Secrets (Vault and cloud-compatible APIs) | `secret.read`, `secret.write`, `secret.delete`, `secret.undelete`, `secret.restore`, `secret.destroy`, `secret.purge`, `secret.list`, `secret.describe` |
+| Tokens and namespaces | `token.create`, `namespace.create`, `namespace.delete` |
+| Sign-ins | `auth.login` (password, passkey, OpenID Connect), `auth.login_failed` (wrong second factor), `auth.identity_linked`, `user.register` |
+| Administration | `apikey.create`, `apikey.revoke`, `role.assign`, `role.remove`, `user.deactivate`, `totp.enable`, `totp.disable`, `passkey.register` |
+
+Refused and failed calls are not recorded. There is no API to read the log yet: query
+the table.
 
 ## Architecture
 

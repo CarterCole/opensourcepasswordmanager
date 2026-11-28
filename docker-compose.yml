@@ -23,8 +23,16 @@ services:
       SECRETD_KITH_ISSUER: ${SECRETD_KITH_ISSUER:-}
       SECRETD_KITH_CLIENT_ID: ${SECRETD_KITH_CLIENT_ID:-}
       SECRETD_KITH_REDIRECT_URI: ${SECRETD_KITH_REDIRECT_URI:-}
+      SECRETD_KITH_CLIENT_SECRET: ${SECRETD_KITH_CLIENT_SECRET:-}
+      SECRETD_KITH_SCOPES: ${SECRETD_KITH_SCOPES:-}
       SECRETD_KITH_ROLE_MAP: ${SECRETD_KITH_ROLE_MAP:-}
       SECRETD_KITH_ACR_VALUES: ${SECRETD_KITH_ACR_VALUES:-}
+      SECRETD_KITH_AUTO_PROVISION: ${SECRETD_KITH_AUTO_PROVISION:-}
+      # Public URL of this server: the Kith redirect URI and passkeys derive from it.
+      SECRETD_RP_ORIGIN: ${SECRETD_RP_ORIGIN:-}
+      SECRETD_RP_ID: ${SECRETD_RP_ID:-}
+      # Other sites allowed to call the API from a browser (none by default).
+      SECRETD_CORS_ORIGINS: ${SECRETD_CORS_ORIGINS:-}
     depends_on:
       postgres:
         condition: service_healthy

@@ -32,6 +32,9 @@ jwt_secret = "<openssl rand -base64 48>"
 #   SECRETD_RP_ORIGIN=https://secretd.example.com    (or SECRETD_KITH_REDIRECT_URI)
 #   SECRETD_KITH_CLIENT_SECRET, SECRETD_KITH_ACR_VALUES, SECRETD_KITH_SCOPES,
 #   SECRETD_KITH_AUTO_PROVISION=true
+#
+# Browser access from other origins is off by default. To allow specific sites:
+#   SECRETD_CORS_ORIGINS=https://admin.example.com,https://tools.example.com
 
 [storage]
 # postgres | sqlite | redis

@@ -191,6 +191,7 @@ async fn app_with(
         database_url: db_url.into(),
         dev_root_token: None,
         jwt_secret: JWT_SECRET.into(),
+        cors_origins: vec![],
         auth: AuthConfig {
             oidc: vec![oidc_cfg],
             ..Default::default()

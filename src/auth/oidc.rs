@@ -169,12 +169,19 @@ impl OidcProvider {
                 self.cfg.issuer
             );
         }
+        // Plain http is for a loopback issuer under local test. An https issuer that
+        // names an http endpoint, even a loopback one, would have us post the
+        // authorization code and client secret to a service on this machine.
+        let issuer_is_https = self.cfg.issuer.starts_with("https://");
         for (n, u) in [
             ("authorization_endpoint", &d.authorization_endpoint),
             ("token_endpoint", &d.token_endpoint),
             ("jwks_uri", &d.jwks_uri),
         ] {
             require_secure_url(n, u)?;
+            if issuer_is_https && !u.starts_with("https://") {
+                bail!("{n} must be https, like the issuer: {u}");
+            }
         }
         if let Some(m) = &d.code_challenge_methods_supported {
             if !m.iter().any(|m| m == "S256") {

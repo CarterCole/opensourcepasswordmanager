@@ -73,7 +73,7 @@ html, body, #root {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 2px 8px;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   letter-spacing: 2px;
   color: var(--text-muted);
   user-select: none;
@@ -81,7 +81,7 @@ html, body, #root {
 
 .secret-revealed {
   color: var(--accent);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   text-decoration: underline;
   text-decoration-style: solid;
   text-decoration-thickness: 1px;

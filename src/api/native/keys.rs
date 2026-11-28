@@ -12,8 +12,9 @@ use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::api::native::audit::{self, Actor, Target};
 use crate::api::native::router::NativeState;
-use crate::auth::ApiKeyService;
+use crate::auth::{ApiKeyService, Claims};
 
 #[derive(Deserialize)]
 pub struct CreateKeyRequest {
@@ -65,8 +66,32 @@ fn builtin_role_id(role: &str) -> Option<Uuid> {
 
 pub async fn create_key(
     State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
     Json(body): Json<CreateKeyRequest>,
 ) -> impl IntoResponse {
+    // A misspelt role must not quietly produce a key with no access (or, before
+    // that was closed, the default one), and an admin must not mint an owner key.
+    let role_id = match body.role.as_deref() {
+        None => None,
+        Some(role) => match builtin_role_id(role) {
+            Some(id) => Some(id),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "unknown role: use owner, admin, developer or reader"})),
+                )
+                    .into_response()
+            }
+        },
+    };
+    if body.role.as_deref() == Some("owner") && !super::users::is_owner(&claims) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "only an owner can create an owner key"})),
+        )
+            .into_response();
+    }
+
     let (raw, prefix, hash) = match ApiKeyService::generate() {
         Ok(t) => t,
         Err(e) => {
@@ -93,7 +118,6 @@ pub async fn create_key(
         }
     };
 
-    let role_id = body.role.as_deref().and_then(builtin_role_id);
     let scopes: Vec<String> = body.scopes.clone().unwrap_or_default();
     let scopes_json = serde_json::to_value(&scopes).unwrap();
 
@@ -116,6 +140,19 @@ pub async fn create_key(
         Ok(r) => {
             let id: Uuid = r.get("id");
             let created_at: DateTime<Utc> = r.get("created_at");
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::of(&claims),
+                "apikey.create",
+                Target {
+                    kind: "api_key",
+                    id: Some(id),
+                    name: Some(&body.name),
+                },
+                json!({ "role": body.role, "expires_at": body.expires_at }),
+            )
+            .await;
             (
                 StatusCode::CREATED,
                 Json(json!({
@@ -183,7 +220,11 @@ pub async fn list_keys(State(s): State<NativeState>) -> impl IntoResponse {
 
 // ── DELETE /api/v1/keys/:id ───────────────────────────────────────────────
 
-pub async fn revoke_key(State(s): State<NativeState>, Path(id): Path<Uuid>) -> impl IntoResponse {
+pub async fn revoke_key(
+    State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
     let result =
         sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
@@ -191,7 +232,22 @@ pub async fn revoke_key(State(s): State<NativeState>, Path(id): Path<Uuid>) -> i
             .await;
 
     match result {
-        Ok(r) if r.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(r) if r.rows_affected() == 1 => {
+            audit::record(
+                &s.pool,
+                Uuid::parse_str(&claims.org).ok(),
+                Actor::of(&claims),
+                "apikey.revoke",
+                Target {
+                    kind: "api_key",
+                    id: Some(id),
+                    name: None,
+                },
+                json!({}),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(_) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "key not found"})),
@@ -211,7 +267,9 @@ pub async fn revoke_key(State(s): State<NativeState>, Path(id): Path<Uuid>) -> i
 /// Returns the role name if valid.
 pub async fn resolve_api_key(pool: &sqlx::PgPool, raw_key: &str) -> anyhow::Result<ResolvedKey> {
     // Fetch candidates by prefix for efficient lookup
-    let prefix = &raw_key[..raw_key.len().min(12)];
+    // By characters, not bytes: slicing at byte 12 would panic on a token whose
+    // 12th byte falls inside a multi-byte character (a JSON or form field can hold one).
+    let prefix: String = raw_key.chars().take(12).collect();
 
     let rows = sqlx::query(
         "SELECT ak.id, ak.key_hash, ak.scopes, ak.org_id, ak.expires_at, r.name as role_name

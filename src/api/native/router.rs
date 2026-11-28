@@ -39,7 +39,10 @@ pub fn native_router(state: NativeState) -> Router {
         .route("/keys/:id", delete(keys::revoke_key))
         .route("/users", get(users::list_users))
         .route("/users/:id", delete(users::deactivate_user))
-        .route("/users/:id/roles/:role", put(users::assign_role))
+        .route(
+            "/users/:id/roles/:role",
+            put(users::assign_role).delete(users::remove_role),
+        )
         .layer(middleware::from_fn(require_admin))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -150,8 +153,13 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
     }
 
     // JWT path. The user (or the API key that made the token) must still be active.
+    // A token confined to a namespace is refused: this API administers the whole
+    // organization (keys, users, roles), which is outside any one namespace.
     match s.sessions.validate(&token) {
-        Ok(claims) if crate::auth::session::subject_is_live(&s.pool, &claims.sub).await => {
+        Ok(claims)
+            if claims.ns.is_empty()
+                && crate::auth::session::subject_is_live(&s.pool, &claims.sub).await =>
+        {
             req.extensions_mut().insert(claims);
             next.run(req).await
         }

@@ -80,6 +80,25 @@ fn access_denied() -> Response {
     )
 }
 
+/// The most secrets one `BatchGetSecretValue` call may name, as in AWS.
+const MAX_BATCH_SECRET_IDS: usize = 20;
+
+/// What the audit log calls a secret: its stored folder and name, as the Vault
+/// API records it (`/app/db`, or `/db` at the root).
+fn resource(path: &str, name: &str) -> String {
+    format!("{path}{name}")
+}
+
+/// Audit metadata for the operation `op`. Never holds a secret value.
+fn audit_meta(op: &str) -> Value {
+    json!({ "api": "aws", "op": op })
+}
+
+/// Audit metadata for an operation that returned or stored version `version`.
+fn audit_meta_version(op: &str, version: i32) -> Value {
+    json!({ "api": "aws", "op": op, "version": version })
+}
+
 fn tags_to_aws(tags: &Value) -> Vec<Value> {
     tags.as_object()
         .map(|m| {
@@ -302,6 +321,14 @@ async fn get_secret_value(state: AppState, who: Principal, body: Value) -> Respo
         resp["SecretString"] = Value::String(String::from_utf8_lossy(&sv.plaintext).into_owned());
     }
 
+    state
+        .audit(
+            &who,
+            "secret.read",
+            &resource(&path, &sname),
+            audit_meta_version("GetSecretValue", sv.version.version_num),
+        )
+        .await;
     (StatusCode::OK, Json(resp)).into_response()
 }
 
@@ -326,6 +353,7 @@ async fn create_secret(state: AppState, who: Principal, body: Value) -> Response
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let resource = resource(&path, &sname);
     use crate::db::WriteSecret;
     match state
         .db
@@ -341,15 +369,25 @@ async fn create_secret(state: AppState, who: Principal, body: Value) -> Response
         })
         .await
     {
-        Ok(sv) => (
-            StatusCode::OK,
-            Json(json!({
-                "ARN": arn(&name),
-                "Name": name,
-                "VersionId": sv.version.id.to_string(),
-            })),
-        )
-            .into_response(),
+        Ok(sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource,
+                    audit_meta_version("CreateSecret", sv.version.version_num),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ARN": arn(&name),
+                    "Name": name,
+                    "VersionId": sv.version.id.to_string(),
+                })),
+            )
+                .into_response()
+        }
         Err(crate::db::DbError::Conflict(_)) => aws_error(
             StatusCode::BAD_REQUEST,
             "ResourceExistsException",
@@ -393,16 +431,26 @@ async fn put_secret_value(state: AppState, who: Principal, body: Value) -> Respo
         )
         .await
     {
-        Ok(sv) => (
-            StatusCode::OK,
-            Json(json!({
-                "ARN": arn(&name),
-                "Name": name,
-                "VersionId": sv.version.id.to_string(),
-                "VersionStages": ["AWSCURRENT"],
-            })),
-        )
-            .into_response(),
+        Ok(sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&path, &sname),
+                    audit_meta_version("PutSecretValue", sv.version.version_num),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ARN": arn(&name),
+                    "Name": name,
+                    "VersionId": sv.version.id.to_string(),
+                    "VersionStages": ["AWSCURRENT"],
+                })),
+            )
+                .into_response()
+        }
         Err(e) => aws_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalServiceError",
@@ -444,6 +492,10 @@ async fn update_secret(state: AppState, who: Principal, body: Value) -> Response
         .map(|s| s.to_string());
 
     let mut version_id = existing.version.id.to_string();
+    let resource = resource(&path, &sname);
+    // What this call has changed so far, for the audit log.
+    let mut meta = audit_meta("UpdateSecret");
+    let mut changed: Vec<&str> = Vec::new();
 
     if has_value {
         let (plaintext, value_type) = extract_secret_value(&body);
@@ -459,7 +511,11 @@ async fn update_secret(state: AppState, who: Principal, body: Value) -> Response
             )
             .await
         {
-            Ok(new_sv) => version_id = new_sv.version.id.to_string(),
+            Ok(new_sv) => {
+                version_id = new_sv.version.id.to_string();
+                meta["version"] = json!(new_sv.version.version_num);
+                changed.push("value");
+            }
             Err(e) => {
                 return aws_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -476,14 +532,25 @@ async fn update_secret(state: AppState, who: Principal, body: Value) -> Response
             .update_secret_description(existing.secret.id, desc)
             .await
         {
+            // The call fails, but a new value stored above stays stored: record it.
+            if !changed.is_empty() {
+                meta["changed"] = json!(changed);
+                state.audit(&who, "secret.write", &resource, meta).await;
+            }
             return aws_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServiceError",
                 &e.to_string(),
             );
         }
+        changed.push("description");
     }
 
+    // A call that names neither a value nor a description writes nothing.
+    if !changed.is_empty() {
+        meta["changed"] = json!(changed);
+        state.audit(&who, "secret.write", &resource, meta).await;
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -518,7 +585,16 @@ async fn delete_secret(state: AppState, who: Principal, body: Value) -> Response
         .await
     {
         Ok(sv) => {
-            let _ = state.store.delete(sv.secret.id).await;
+            if state.store.delete(sv.secret.id).await.is_ok() {
+                state
+                    .audit(
+                        &who,
+                        "secret.delete",
+                        &resource(&path, &sname),
+                        audit_meta("DeleteSecret"),
+                    )
+                    .await;
+            }
             (
                 StatusCode::OK,
                 Json(json!({
@@ -555,14 +631,24 @@ async fn restore_secret_handler(state: AppState, who: Principal, body: Value) ->
         .restore_secret(state.default_env_id, &path, &sname)
         .await
     {
-        Ok(_meta) => (
-            StatusCode::OK,
-            Json(json!({
-                "ARN": arn(&name),
-                "Name": name,
-            })),
-        )
-            .into_response(),
+        Ok(_meta) => {
+            state
+                .audit(
+                    &who,
+                    "secret.restore",
+                    &resource(&path, &sname),
+                    audit_meta("RestoreSecret"),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ARN": arn(&name),
+                    "Name": name,
+                })),
+            )
+                .into_response()
+        }
         Err(crate::db::DbError::NotFound) => not_found(&name),
         Err(e) => aws_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -621,6 +707,9 @@ async fn list_secrets(state: AppState, who: Principal, body: Value) -> Response 
                 None
             };
 
+            state
+                .audit(&who, "secret.list", "/", audit_meta("ListSecrets"))
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -702,6 +791,14 @@ async fn list_secret_version_ids(state: AppState, who: Principal, body: Value) -
         })
         .collect();
 
+    state
+        .audit(
+            &who,
+            "secret.describe",
+            &resource(&path, &sname),
+            audit_meta("ListSecretVersionIds"),
+        )
+        .await;
     (
         StatusCode::OK,
         Json(json!({
@@ -737,6 +834,14 @@ async fn describe_secret(state: AppState, who: Principal, body: Value) -> Respon
     {
         Ok(sv) => {
             let version_id = sv.version.id.to_string();
+            state
+                .audit(
+                    &who,
+                    "secret.describe",
+                    &resource(&path, &sname),
+                    audit_meta_version("DescribeSecret", sv.version.version_num),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -757,6 +862,14 @@ async fn describe_secret(state: AppState, who: Principal, body: Value) -> Respon
 
 async fn batch_get_secret_value(state: AppState, who: Principal, body: Value) -> Response {
     let ids = match body.get("SecretIdList").and_then(|v| v.as_array()) {
+        // Refuse an oversized list before doing any work for it.
+        Some(arr) if arr.len() > MAX_BATCH_SECRET_IDS => {
+            return aws_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidParameterException",
+                &format!("SecretIdList can have at most {MAX_BATCH_SECRET_IDS} entries"),
+            )
+        }
         Some(arr) => arr
             .iter()
             .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -806,6 +919,14 @@ async fn batch_get_secret_value(state: AppState, who: Principal, body: Value) ->
                         Value::String(String::from_utf8_lossy(&sv.plaintext).into_owned());
                 }
                 secret_values.push(entry);
+                state
+                    .audit(
+                        &who,
+                        "secret.read",
+                        &resource(&path, &sname),
+                        audit_meta_version("BatchGetSecretValue", sv.version.version_num),
+                    )
+                    .await;
             }
             Err(_) => {
                 errors.push(json!({
@@ -926,7 +1047,22 @@ async fn tag_resource(state: AppState, who: Principal, body: Value, adding: bool
         .update_secret_tags(sv.secret.id, Value::Object(current))
         .await
     {
-        Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Ok(()) => {
+            let op = if adding {
+                "TagResource"
+            } else {
+                "UntagResource"
+            };
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&path, &sname),
+                    audit_meta(op),
+                )
+                .await;
+            (StatusCode::OK, Json(json!({}))).into_response()
+        }
         Err(e) => aws_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalServiceError",
@@ -975,15 +1111,25 @@ async fn rotate_secret(state: AppState, who: Principal, body: Value) -> Response
         )
         .await
     {
-        Ok(new_sv) => (
-            StatusCode::OK,
-            Json(json!({
-                "ARN": arn(&name),
-                "Name": name,
-                "VersionId": new_sv.version.id.to_string(),
-            })),
-        )
-            .into_response(),
+        Ok(new_sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&path, &sname),
+                    audit_meta_version("RotateSecret", new_sv.version.version_num),
+                )
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ARN": arn(&name),
+                    "Name": name,
+                    "VersionId": new_sv.version.id.to_string(),
+                })),
+            )
+                .into_response()
+        }
         Err(e) => aws_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalServiceError",

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
 
@@ -17,6 +17,13 @@ async fn main() -> Result<()> {
 
     let cfg = config::Config::from_env()?;
     let listen_addr = cfg.listen_addr.clone();
+    let cors = api::security::cors_layer(&cfg.cors_origins);
+    if cors.is_some() {
+        tracing::info!(
+            "cross-origin browser access allowed from: {}",
+            cfg.cors_origins.join(", ")
+        );
+    }
     tracing::info!("secretd starting on {}", listen_addr);
 
     let crypto = Arc::new(core::CryptoEngine::from_env()?);
@@ -177,9 +184,14 @@ async fn main() -> Result<()> {
         );
     }
 
-    let app = app
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive());
+    // No CORS headers unless origins are configured: other sites' pages must not
+    // be able to drive this API from a visitor's browser.
+    let mut app = app
+        .layer(axum::middleware::from_fn(api::security::security_headers))
+        .layer(TraceLayer::new_for_http());
+    if let Some(cors) = cors {
+        app = app.layer(cors);
+    }
 
     let addr: SocketAddr = listen_addr.parse().context("invalid listen addr")?;
     let listener = tokio::net::TcpListener::bind(addr).await?;

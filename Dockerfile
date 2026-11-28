@@ -20,7 +20,7 @@ WORKDIR /app
 COPY . .
 COPY --from=web /web/dist web/dist
 
-RUN cargo build --release --bin secretd --features embed-ui
+RUN cargo build --locked --release --bin secretd --features embed-ui
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
@@ -33,6 +33,10 @@ COPY --from=builder /app/target/release/secretd /usr/local/bin/secretd
 # The server loads migrations at runtime from CARGO_MANIFEST_DIR/migrations
 # (baked in as /app at build time), so ship them at that same path.
 COPY --from=builder /app/migrations /app/migrations
+
+# Nothing here needs root: the server only reads its migrations and listens on 8200.
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin secretd
+USER secretd
 
 EXPOSE 8200
 

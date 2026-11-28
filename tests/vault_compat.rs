@@ -731,3 +731,61 @@ async fn created_token_lifetime_is_capped() {
         assert_eq!(child.exp - child.iat, 32 * 86400);
     }
 }
+
+// ── audit log ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn secret_operations_are_audited() {
+    let (state, backend) = common::make_vault_state_with_backend();
+    let app = vault_router(state);
+    let write = common::json_req(
+        "POST",
+        "/secret/data/app/db",
+        json!({ "data": { "password": "hunter2-do-not-log" } }),
+    );
+    assert_eq!(common::call(app.clone(), write).await.0, StatusCode::OK);
+    for (method, uri, body) in [
+        ("GET", "/secret/data/app/db", json!(null)),
+        ("GET", "/secret/data/app/missing", json!(null)), // 404: nothing to record
+        (
+            "POST",
+            "/auth/token/create",
+            json!({ "policies": ["reader"] }),
+        ),
+        ("DELETE", "/secret/data/app/db", json!(null)),
+        (
+            "POST",
+            "/secret/undelete/app/db",
+            json!({ "versions": [1] }),
+        ),
+        ("PUT", "/secret/destroy/app/db", json!({ "versions": [1] })),
+        ("DELETE", "/secret/metadata/app/db", json!(null)),
+    ] {
+        let (status, body) = common::call(app.clone(), common::json_req(method, uri, body)).await;
+        assert!(
+            status.is_success() || uri.ends_with("missing"),
+            "{method} {uri}: {status} {body}"
+        );
+    }
+
+    let rows = backend.audits();
+    let got: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.action.as_str(), r.resource_name.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("secret.write", "/app/db"),
+            ("secret.read", "/app/db"),
+            ("token.create", ""),
+            ("secret.delete", "/app/db"),
+            ("secret.undelete", "/app/db"),
+            ("secret.destroy", "/app/db"),
+            ("secret.purge", "/app/db"),
+        ]
+    );
+    // Who (the dev root token here), and never the secret itself.
+    assert!(rows.iter().all(|r| r.actor_type.as_deref() == Some("root")));
+    assert!(!serde_json::to_string(&rows).unwrap().contains("hunter2"));
+}

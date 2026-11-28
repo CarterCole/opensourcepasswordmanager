@@ -22,6 +22,37 @@ pub struct Config {
     pub dev_root_token: Option<String>,
     pub jwt_secret: String,
     pub auth: AuthConfig,
+    /// Origins (scheme://host[:port]) whose pages may call the API from a browser.
+    /// Empty by default: no cross-origin access. From `SECRETD_CORS_ORIGINS`.
+    pub cors_origins: Vec<String>,
+}
+
+/// Parse `SECRETD_CORS_ORIGINS`: a comma-separated list of exact origins. Strict, as
+/// a typo here must stop startup rather than open (or silently fail to open) access;
+/// `*` is refused because any site could then drive the API.
+fn parse_cors_origins(raw: &str) -> Result<Vec<String>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(|o| {
+            let url = url::Url::parse(o)
+                .with_context(|| format!("SECRETD_CORS_ORIGINS: {o:?} is not an origin"))?;
+            // No wildcards: an origin is matched exactly, so `*.example` would
+            // never match anything, and the operator would not find out.
+            let plain = matches!(url.scheme(), "http" | "https")
+                && !o.contains('*')
+                && url.host().is_some()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none();
+            if !plain {
+                bail!("SECRETD_CORS_ORIGINS: {o:?} must be scheme://host[:port] and nothing else");
+            }
+            Ok(url.origin().ascii_serialization())
+        })
+        .collect()
 }
 
 /// Which human login methods are enabled. All default to disabled.
@@ -197,7 +228,13 @@ impl Config {
             _ => None,
         };
 
-        let rp_origin = std::env::var("SECRETD_RP_ORIGIN").ok();
+        // Set-but-empty counts as unset (Compose passes unset variables through empty).
+        let non_empty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let rp_origin = non_empty("SECRETD_RP_ORIGIN");
+        let cors_origins = match non_empty("SECRETD_CORS_ORIGINS") {
+            Some(raw) => parse_cors_origins(&raw)?,
+            None => Vec::new(),
+        };
         let oidc: Vec<OidcConfig> = kith_from_env(rp_origin.as_deref())?.into_iter().collect();
 
         Ok(Self {
@@ -212,16 +249,37 @@ impl Config {
                     .unwrap_or(false),
                 ldap: None, // configured via TOML only (too many fields for env)
                 oidc,
-                rp_id: std::env::var("SECRETD_RP_ID").ok(),
+                rp_id: non_empty("SECRETD_RP_ID"),
                 rp_origin,
             },
+            cors_origins,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_role_map;
+    use super::{parse_cors_origins, parse_role_map};
+
+    #[test]
+    fn cors_origins_are_exact_origins() {
+        assert_eq!(
+            parse_cors_origins("https://a.example, http://localhost:5173/ ,").unwrap(),
+            ["https://a.example", "http://localhost:5173"]
+        );
+        assert!(parse_cors_origins("").unwrap().is_empty());
+        for bad in [
+            "*",
+            "a.example",
+            "https://a.example/app",
+            "https://*.example",
+            "https://u:p@a.example",
+            "ftp://a.example",
+            "https://a.example?x=1",
+        ] {
+            assert!(parse_cors_origins(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn role_map_is_strict() {

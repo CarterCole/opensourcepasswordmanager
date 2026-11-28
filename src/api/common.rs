@@ -34,9 +34,30 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// Record a shim operation on a secret in the audit log, the same way the Vault
+    /// API does: `action` is `secret.read`, `secret.write`, `secret.delete`, ...;
+    /// `resource_name` is the secret's stored folder and name (`/app/db`), or the
+    /// folder for a listing; `metadata` says which API it came through. Best effort
+    /// (see [`VaultState::audit`]).
+    pub async fn audit(
+        &self,
+        who: &Principal,
+        action: &str,
+        resource_name: &str,
+        metadata: serde_json::Value,
+    ) {
+        self.vault_state()
+            .audit(&who.claims, action, "secret", None, resource_name, metadata)
+            .await;
+    }
+}
+
 /// A verified caller of a cloud-compat shim, and what its policies let it do.
 pub struct Principal {
     policies: Vec<String>,
+    /// For the audit log: who this is (see [`AppState::audit`]).
+    claims: crate::api::vault::auth::VaultClaims,
 }
 
 impl Principal {
@@ -116,7 +137,8 @@ pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<Princ
         // it belongs to that org and is not confined to a child namespace.
         if claims.org_id == state.default_org_id && ns_allows(&claims.token_ns, "") {
             return Ok(Principal {
-                policies: claims.policies,
+                policies: claims.policies.clone(),
+                claims,
             });
         }
     }

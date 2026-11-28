@@ -12,6 +12,17 @@ use sqlx::Row;
 
 pub struct EmailPasswordProvider;
 
+/// A well-formed Argon2 hash that no password matches, verified against when there
+/// is no real one to check (see `authenticate`).
+fn decoy_hash() -> PasswordHash<'static> {
+    static DECOY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = DECOY.get_or_init(|| {
+        super::apikey::ApiKeyService::hash(&uuid::Uuid::new_v4().to_string())
+            .expect("hashing a decoy password")
+    });
+    PasswordHash::new(hash).expect("a hash we just made parses")
+}
+
 #[async_trait]
 impl AuthProvider for EmailPasswordProvider {
     fn id(&self) -> &str {
@@ -59,12 +70,20 @@ impl AuthProvider for EmailPasswordProvider {
         )
         .bind(email)
         .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("invalid credentials"))?;
+        .await?;
 
-        let hash: Option<String> = row.try_get("password_hash")?;
-        let hash =
-            hash.ok_or_else(|| anyhow::anyhow!("password login not configured for this account"))?;
+        // An unknown address, or an account with no password (one that signs in
+        // through OpenID Connect), must look like a wrong password: same answer, and
+        // the same hashing work, so neither the reply nor its timing says which
+        // accounts exist.
+        let hash: Option<String> = match &row {
+            Some(r) => r.try_get("password_hash")?,
+            None => None,
+        };
+        let (Some(row), Some(hash)) = (row, hash) else {
+            let _ = Argon2::default().verify_password(password.as_bytes(), &decoy_hash());
+            return Err(anyhow::anyhow!("invalid credentials"));
+        };
 
         let parsed =
             PasswordHash::new(&hash).map_err(|_| anyhow::anyhow!("invalid credentials"))?;

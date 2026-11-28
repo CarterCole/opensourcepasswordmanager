@@ -80,6 +80,25 @@ fn entry_target(store: &str, name: &str) -> String {
     secret_target(&cf_path(store), name)
 }
 
+/// The most secrets one batch create may carry.
+const MAX_BATCH_SECRETS: usize = 100;
+
+/// What the audit log calls a secret in a store: its stored folder and name. The
+/// store folder (`/cf/<store>`) has no trailing slash, so one is added between.
+fn resource(store: &str, name: &str) -> String {
+    format!("{}/{name}", cf_path(store))
+}
+
+/// Audit metadata for the operation `op`. Never holds a secret value.
+fn audit_meta(op: &str) -> Value {
+    json!({ "api": "cloudflare", "op": op })
+}
+
+/// Audit metadata for an operation that stored version `version`.
+fn audit_meta_version(op: &str, version: i32) -> Value {
+    json!({ "api": "cloudflare", "op": op, "version": version })
+}
+
 // ── quota ─────────────────────────────────────────────────────────────────────
 
 pub async fn get_quota(
@@ -190,6 +209,9 @@ pub async fn list_store_secrets(
                 .map(|s| secret_meta_object(&s.id.to_string(), &s.name, &store))
                 .collect();
             let n = items.len();
+            state
+                .audit(&who, "secret.list", &path, audit_meta("ListSecrets"))
+                .await;
             cf_ok_with_info(json!(items), n)
         }
         Err(e) => cf_error(StatusCode::INTERNAL_SERVER_ERROR, 7000, &e.to_string()),
@@ -211,6 +233,14 @@ pub async fn batch_create_secrets(
         Some(a) => a.clone(),
         None => return cf_error(StatusCode::BAD_REQUEST, 7001, "body must be an array"),
     };
+    // Refuse an oversized batch before writing any of it.
+    if items.len() > MAX_BATCH_SECRETS {
+        return cf_error(
+            StatusCode::BAD_REQUEST,
+            7001,
+            &format!("a batch can have at most {MAX_BATCH_SECRETS} secrets"),
+        );
+    }
 
     // All or nothing: refuse the batch before writing any of it.
     let allowed = items
@@ -241,6 +271,14 @@ pub async fn batch_create_secrets(
             .await
         {
             results.push(secret_meta_object(&sv.secret.id.to_string(), name, &store));
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&store, name),
+                    audit_meta_version("CreateSecrets", sv.version.version_num),
+                )
+                .await;
         }
     }
 
@@ -264,11 +302,22 @@ pub async fn get_store_secret(
         .get(state.default_env_id, &path, &secret, None)
         .await
     {
-        Ok(sv) => cf_ok(secret_meta_object(
-            &sv.secret.id.to_string(),
-            &secret,
-            &store,
-        )),
+        Ok(sv) => {
+            // Values are write-only here: this returns the metadata, never the value.
+            state
+                .audit(
+                    &who,
+                    "secret.describe",
+                    &resource(&store, &secret),
+                    audit_meta("GetSecret"),
+                )
+                .await;
+            cf_ok(secret_meta_object(
+                &sv.secret.id.to_string(),
+                &secret,
+                &store,
+            ))
+        }
         Err(_) => cf_error(StatusCode::NOT_FOUND, 7003, "Secret not found"),
     }
 }
@@ -309,7 +358,17 @@ pub async fn update_store_secret(
         )
         .await
     {
-        Ok(sv) => cf_ok(secret_meta_object(&sv.secret.id.to_string(), &name, &store)),
+        Ok(sv) => {
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&store, &name),
+                    audit_meta_version("UpdateSecret", sv.version.version_num),
+                )
+                .await;
+            cf_ok(secret_meta_object(&sv.secret.id.to_string(), &name, &store))
+        }
         Err(e) => cf_error(StatusCode::INTERNAL_SERVER_ERROR, 7000, &e.to_string()),
     }
 }
@@ -332,7 +391,16 @@ pub async fn delete_store_secret(
         .await
     {
         Ok(sv) => {
-            let _ = state.store.delete(sv.secret.id).await;
+            if state.store.delete(sv.secret.id).await.is_ok() {
+                state
+                    .audit(
+                        &who,
+                        "secret.delete",
+                        &resource(&store, &secret),
+                        audit_meta("DeleteSecret"),
+                    )
+                    .await;
+            }
             cf_ok(json!({ "id": sv.secret.id.to_string() }))
         }
         Err(_) => cf_error(StatusCode::NOT_FOUND, 7003, "Secret not found"),

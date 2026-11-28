@@ -81,6 +81,7 @@ async fn second_factor_guessing_is_throttled() {
             database_url: db.clone(),
             dev_root_token: None,
             jwt_secret: JWT_SECRET.into(),
+            cors_origins: vec![],
             auth: AuthConfig {
                 email: true,
                 ..Default::default()

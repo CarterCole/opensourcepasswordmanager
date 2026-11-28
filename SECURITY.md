@@ -43,6 +43,23 @@ These are documented so operators can make informed decisions:
   does not coordinate across replicas; for multi-instance deployments add a
   shared limiter or a WAF / reverse proxy.
 - **API key `scopes` are not enforced.** Only the key's role grants access.
+- **OpenID Connect links accounts by verified email.** The first time someone signs in
+  through the provider, a verified email that matches an existing user (an owner
+  included) signs them in as that user, without that account's password or TOTP.
+  Whoever controls that mailbox at the provider controls the account, so only connect
+  a provider you trust for that. Each link is recorded as `auth.identity_linked`.
+- **The audit log is an ordinary table.** It is not tamper-evident, the database
+  role the server uses can rewrite it, refused requests are not recorded, and there
+  is no API to read it.
+- **Ciphertext is not bound to its secret.** Someone who can write to the database
+  can move one secret's encrypted rows under another secret's name.
+- **Internal error text reaches clients.** Some 500 responses include the database
+  error message.
+- **The Compose file runs the server as the PostgreSQL superuser** (`POSTGRES_USER`).
+  Create a separate, unprivileged role for production.
+- **One open dependency advisory in the build:** RUSTSEC-2026-0459 (the SQLite C
+  library bundled by `libsqlite3-sys`). The fix needs sqlx 0.9, which needs Rust 1.94.
+  It affects SQLite mode only.
 - **Role changes wait for the next sign-in.** Roles are read at sign-in and carried
   in the JWT, so a role added or removed in the database takes effect when the
   session expires (7 days; 12 hours when an OpenID Connect role map is used).
@@ -55,6 +72,36 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **Other sites can no longer drive the API from a browser.** Every response used to
+  carry permissive CORS headers. Now none are sent unless `SECRETD_CORS_ORIGINS`
+  lists exact origins, and never with credentials. If you call the API from a web
+  page on another origin, list that origin.
+- **Security headers on every response:** a Content-Security-Policy, no framing, no
+  MIME sniffing, no referrer, `no-store` caching for everything but the UI's static
+  assets, and HSTS behind HTTPS. The UI no longer loads fonts from a third party.
+- **A token confined to a namespace is refused by the admin API** (`/api/v1`), where
+  an `admin` or `owner` one could previously create a root API key.
+- **Only an owner can grant or remove `owner`**, create an owner API key, or
+  deactivate an owner; an `admin` could do all three. Roles can now be removed
+  (`DELETE /api/v1/users/{id}/roles/{role}`), and an API key with a misspelt role is
+  rejected instead of being created with no role.
+- **The audit log covers reads and administration.** It recorded only Vault writes
+  and namespace changes; see "Audit log" in the README for what it records now.
+- **First-user registration cannot be raced** into two owners, and it can no longer
+  be reached from another site's page (see CORS above).
+- **Login gives nothing away:** an unknown account, an account without a password
+  and a wrong password get the same answer after the same hashing work, and
+  provider or database errors are no longer echoed.
+- **The all-zero example KEK is refused at startup.** Compose files up to 0.2.2
+  shipped it. If your data was written under it, set
+  `SECRETD_ALLOW_INSECURE_KEK=true` to start, then move the secrets to a real key.
+- **Batch calls are bounded:** AWS `BatchGetSecretValue` takes at most 20 ids and a
+  Cloudflare batch write at most 100 secrets.
+- Also: a backup code can no longer be spent twice by simultaneous logins; a token
+  containing non-ASCII characters no longer crashes the request; an https OpenID
+  Connect issuer may not name plain-http endpoints; the container runs as an
+  unprivileged user; and vulnerable dependencies were updated (rustls, rustls-webpki,
+  webpki-roots, tokio, sqlx 0.8).
 - **`acr_values` is enforced on OpenID Connect sign-in.** `SECRETD_KITH_ACR_VALUES`
   used to be sent to the provider but never checked, so a user who removed it from
   the sign-in URL could get in with a weaker login (and skip the linked account's

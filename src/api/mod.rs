@@ -5,4 +5,5 @@ pub mod cloudflare;
 pub mod common;
 pub mod gcp;
 pub mod native;
+pub mod security;
 pub mod vault;

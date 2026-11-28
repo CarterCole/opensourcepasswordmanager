@@ -35,6 +35,23 @@ fn throttle(uid: Uuid) -> Result<String, axum::response::Response> {
     }
 }
 
+/// Record a change to an account's second factor.
+async fn totp_event(s: &NativeState, claims: &Claims, uid: Uuid, action: &str) {
+    super::audit::record(
+        &s.pool,
+        Uuid::parse_str(&claims.org).ok(),
+        super::audit::Actor::of(claims),
+        action,
+        super::audit::Target {
+            kind: "user",
+            id: Some(uid),
+            name: None,
+        },
+        json!({}),
+    )
+    .await;
+}
+
 #[allow(clippy::result_large_err)]
 fn user_id(claims: &Claims) -> Result<Uuid, axum::response::Response> {
     Uuid::parse_str(&claims.sub).map_err(|_| {
@@ -275,6 +292,7 @@ pub async fn verify(
             .into_response();
     }
 
+    totp_event(&s, &claims, uid, "totp.enable").await;
     (
         StatusCode::OK,
         Json(json!({
@@ -361,5 +379,6 @@ pub async fn disable(
     ).bind(uid).execute(&s.pool).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
     }
+    totp_event(&s, &claims, uid, "totp.disable").await;
     StatusCode::NO_CONTENT.into_response()
 }

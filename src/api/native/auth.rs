@@ -5,6 +5,7 @@ use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::api::native::audit::{self, Actor, Target};
 use crate::api::native::router::NativeState;
 
 // ── GET /api/v1/auth/providers ─────────────────────────────────────────────
@@ -50,9 +51,13 @@ pub async fn login(
     {
         Ok(u) => u,
         Err(e) => {
+            // One answer for every failure (unknown account, wrong password, no
+            // password set, database trouble): the reason goes to the log, not to
+            // whoever is guessing.
+            tracing::warn!("login failed for provider {:?}: {e}", body.provider);
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({"error": e.to_string()})),
+                Json(json!({"error": "invalid credentials"})),
             )
                 .into_response();
         }
@@ -90,6 +95,20 @@ pub async fn login(
             }))).into_response();
         }
         TotpOutcome::Invalid => {
+            // The password was right and the code was not: worth a record.
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::user(user_id, &user.email),
+                "auth.login_failed",
+                Target {
+                    kind: "user",
+                    id: Some(user_id),
+                    name: Some(&user.email),
+                },
+                json!({ "provider": body.provider, "reason": "second factor" }),
+            )
+            .await;
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "invalid_totp"})),
@@ -109,7 +128,22 @@ pub async fn login(
         .issue(user_id, org_id, &user.email, roles, true, 86400 * 7);
 
     match token {
-        Ok(t) => Json(json!({ "token": t, "token_type": "Bearer" })).into_response(),
+        Ok(t) => {
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::user(user_id, &user.email),
+                "auth.login",
+                Target {
+                    kind: "user",
+                    id: Some(user_id),
+                    name: Some(&user.email),
+                },
+                json!({ "provider": body.provider }),
+            )
+            .await;
+            Json(json!({ "token": t, "token_type": "Bearer" })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -179,15 +213,25 @@ async fn enforce_totp(
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     if let Some(idx) = crate::auth::BackupCodes::consume(&code, &hashes) {
+        let before = serde_json::to_value(&hashes).unwrap_or(json!([]));
         let mut remaining = hashes;
         remaining.remove(idx);
-        let json = serde_json::to_value(&remaining).unwrap_or(json!([]));
-        let _ = sqlx::query("UPDATE users SET backup_codes_hash = $1 WHERE id = $2")
-            .bind(json)
-            .bind(user_id)
-            .execute(&s.pool)
-            .await;
-        return TotpOutcome::Ok;
+        let after = serde_json::to_value(&remaining).unwrap_or(json!([]));
+        // Only if the list is still the one we checked: of two logins racing with the
+        // same code, the second finds it already spent.
+        let spent = sqlx::query(
+            "UPDATE users SET backup_codes_hash = $1 WHERE id = $2 AND backup_codes_hash = $3",
+        )
+        .bind(after)
+        .bind(user_id)
+        .bind(before)
+        .execute(&s.pool)
+        .await;
+        return match spent {
+            Ok(r) if r.rows_affected() == 1 => TotpOutcome::Ok,
+            Ok(_) => TotpOutcome::Invalid,
+            Err(e) => TotpOutcome::Error(e.to_string()),
+        };
     }
 
     TotpOutcome::Invalid
@@ -310,55 +354,60 @@ pub async fn register(
     // Open registration is a first-user bootstrap ONLY. Once any user exists, the
     // endpoint is closed — additional users must be invited by an admin — so a
     // stranger can never self-register (and never be granted the owner role).
-    let user_count: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE org_id = $1")
-        .bind(org_id)
-        .fetch_one(&s.pool)
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
+    //
+    // The check and the insert run in one transaction behind an advisory lock, so two
+    // registrations racing for an empty database cannot both become the owner.
+    let created: Result<Option<Uuid>, sqlx::Error> = async {
+        let mut tx = s.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('secretd:first-user'))")
+            .execute(&mut *tx)
+            .await?;
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if user_count > 0 {
+            return Ok(None);
         }
-    };
-    if user_count > 0 {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "registration is closed; an administrator must invite additional users"})),
+        let user_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (org_id, email, display_name, password_hash)
+             VALUES ($1, $2, $3, $4) RETURNING id",
         )
-            .into_response();
+        .bind(org_id)
+        .bind(&body.email)
+        .bind(&body.display_name)
+        .bind(&hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        // First user bootstraps as owner.
+        sqlx::query(
+            "INSERT INTO role_assignments (user_id, role_id, scope_type, scope_id)
+             VALUES ($1, '00000000-0000-0000-0000-000000000001', 'org', $2)",
+        )
+        .bind(user_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(user_id))
     }
-
-    let row = sqlx::query(
-        "INSERT INTO users (org_id, email, display_name, password_hash)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (email) DO NOTHING
-         RETURNING id",
-    )
-    .bind(org_id)
-    .bind(&body.email)
-    .bind(&body.display_name)
-    .bind(&hash)
-    .fetch_optional(&s.pool)
     .await;
 
-    match row {
-        Ok(Some(r)) => {
-            let user_id: Uuid = r.get("id");
-            // First user bootstraps as owner.
-            let _ = sqlx::query(
-                "INSERT INTO role_assignments (user_id, role_id, scope_type, scope_id)
-                 VALUES ($1, '00000000-0000-0000-0000-000000000001', 'org', $2)
-                 ON CONFLICT DO NOTHING",
+    match created {
+        Ok(Some(user_id)) => {
+            audit::record(
+                &s.pool,
+                Some(org_id),
+                Actor::user(user_id, &body.email),
+                "user.register",
+                Target {
+                    kind: "user",
+                    id: Some(user_id),
+                    name: Some(&body.email),
+                },
+                json!({ "role": "owner" }),
             )
-            .bind(user_id)
-            .bind(org_id)
-            .execute(&s.pool)
             .await;
-
             (
                 StatusCode::CREATED,
                 Json(json!({ "user_id": user_id, "email": body.email })),
@@ -366,14 +415,17 @@ pub async fn register(
                 .into_response()
         }
         Ok(None) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "email already registered"})),
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "registration is closed; an administrator must invite additional users"})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("first-user registration failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "registration failed"})),
+            )
+                .into_response()
+        }
     }
 }

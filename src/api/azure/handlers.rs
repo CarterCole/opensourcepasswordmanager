@@ -48,6 +48,22 @@ fn not_found(name: &str) -> Response {
     )
 }
 
+/// What the audit log calls a secret: its stored folder and name, as the Vault
+/// API records it. Key Vault secrets all live in the root folder, so `/<name>`.
+fn resource(name: &str) -> String {
+    format!("/{name}")
+}
+
+/// Audit metadata for the operation `op`. Never holds a secret value.
+fn audit_meta(op: &str) -> Value {
+    json!({ "api": "azure", "op": op })
+}
+
+/// Audit metadata for an operation that returned or stored version `version`.
+fn audit_meta_version(op: &str, version: i32) -> Value {
+    json!({ "api": "azure", "op": op, "version": version })
+}
+
 fn ts_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -101,6 +117,14 @@ pub async fn set_secret(
         Ok(sv) => {
             let ts = sv.secret.updated_at.timestamp();
             let vid = sv.version.id.to_string();
+            state
+                .audit(
+                    &who,
+                    "secret.write",
+                    &resource(&name),
+                    audit_meta_version("SetSecret", sv.version.version_num),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(build_bundle(&vault, &name, value, &vid, ts)),
@@ -134,6 +158,14 @@ pub async fn get_secret(
             let value = String::from_utf8_lossy(&sv.plaintext).to_string();
             let ts = sv.secret.updated_at.timestamp();
             let vid = sv.version.id.to_string();
+            state
+                .audit(
+                    &who,
+                    "secret.read",
+                    &resource(&name),
+                    audit_meta_version("GetSecret", sv.version.version_num),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(build_bundle(&vault, &name, &value, &vid, ts)),
@@ -166,6 +198,15 @@ pub async fn get_secret_version(
         Ok(sv) => {
             let value = String::from_utf8_lossy(&sv.plaintext).to_string();
             let ts = sv.secret.updated_at.timestamp();
+            // The version recorded is the one whose value was returned.
+            state
+                .audit(
+                    &who,
+                    "secret.read",
+                    &resource(&name),
+                    audit_meta_version("GetSecretVersion", sv.version.version_num),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(build_bundle(&vault, &name, &value, &version, ts)),
@@ -198,7 +239,16 @@ pub async fn delete_secret(
         Ok(sv) => {
             let ts = sv.secret.updated_at.timestamp();
             let vid = sv.version.id.to_string();
-            let _ = state.store.delete(sv.secret.id).await;
+            if state.store.delete(sv.secret.id).await.is_ok() {
+                state
+                    .audit(
+                        &who,
+                        "secret.delete",
+                        &resource(&name),
+                        audit_meta("DeleteSecret"),
+                    )
+                    .await;
+            }
             let bundle = json!({
                 "id": secret_id_url(&vault, &name, &vid),
                 "attributes": {
@@ -246,6 +296,9 @@ pub async fn list_secrets(
                     })
                 })
                 .collect();
+            state
+                .audit(&who, "secret.list", "/", audit_meta("GetSecrets"))
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({ "value": items, "nextLink": null })),
@@ -284,6 +337,14 @@ pub async fn list_versions(
                     "enabled": true, "created": ts, "updated": ts, "recoveryLevel": "Purgeable",
                 },
             })];
+            state
+                .audit(
+                    &who,
+                    "secret.describe",
+                    &resource(&name),
+                    audit_meta_version("GetSecretVersions", sv.version.version_num),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({ "value": items, "nextLink": null })),

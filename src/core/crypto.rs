@@ -17,6 +17,11 @@ pub struct CryptoEngine {
     kek: [u8; 32],
 }
 
+/// True for a key made of one repeated byte (the all-zero example, in particular).
+fn is_placeholder_kek(key: &[u8]) -> bool {
+    key.first().is_some_and(|b| *b == 0) && key.iter().all(|b| *b == key[0])
+}
+
 impl CryptoEngine {
     /// Load from environment: `SECRETD_KEK_ID` (UUID) and `SECRETD_KEK` (base64, 32 bytes).
     pub fn from_env() -> Result<Self> {
@@ -30,6 +35,26 @@ impl CryptoEngine {
 
         if kek_bytes.len() != 32 {
             bail!("SECRETD_KEK must decode to exactly 32 bytes");
+        }
+        // Compose files up to v0.2.2 shipped an all-zero key. It is public, so data
+        // under it is not protected: refuse it like the other example secrets.
+        if is_placeholder_kek(&kek_bytes) {
+            let allowed = matches!(
+                std::env::var("SECRETD_ALLOW_INSECURE_KEK").as_deref(),
+                Ok("true") | Ok("1")
+            );
+            if !allowed {
+                bail!(
+                    "SECRETD_KEK is the all-zero example key, which is public — generate a real one \
+                     with `openssl rand -base64 32`. If existing data was written under this key, \
+                     set SECRETD_ALLOW_INSECURE_KEK=true to start anyway, read the secrets out, and \
+                     store them again under a new key"
+                );
+            }
+            tracing::error!(
+                "SECRETD_KEK is the public all-zero example key (SECRETD_ALLOW_INSECURE_KEK is set): \
+                 stored secrets are NOT protected. Move them to a real key."
+            );
         }
         let mut kek = [0u8; 32];
         kek.copy_from_slice(&kek_bytes);
@@ -135,6 +160,15 @@ mod tests {
         std::env::set_var("SECRETD_KEK_ID", "00000000-0000-0000-0000-000000000099");
         std::env::set_var("SECRETD_KEK", B64.encode([42u8; 32]));
         CryptoEngine::from_env().unwrap()
+    }
+
+    #[test]
+    fn the_all_zero_example_key_is_recognised() {
+        assert!(is_placeholder_kek(&[0u8; 32]));
+        assert!(!is_placeholder_kek(&[42u8; 32]));
+        let mut one_bit = [0u8; 32];
+        one_bit[31] = 1;
+        assert!(!is_placeholder_kek(&one_bit));
     }
 
     #[test]

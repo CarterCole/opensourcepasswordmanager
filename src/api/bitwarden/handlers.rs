@@ -118,6 +118,16 @@ pub async fn list_collections(State(state): State<AppState>, headers: HeaderMap)
                     })
                 })
                 .collect();
+            // The one Bitwarden call that reads stored secrets: it lists every
+            // secret to return the folders they are in.
+            state
+                .audit(
+                    &who,
+                    "secret.list",
+                    "/",
+                    json!({ "api": "bitwarden", "op": "ListCollections" }),
+                )
+                .await;
             (
                 StatusCode::OK,
                 Json(json!({ "object": "list", "data": data, "continuationToken": null })),

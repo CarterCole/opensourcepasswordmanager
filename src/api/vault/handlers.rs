@@ -200,18 +200,13 @@ pub async fn ns_create(
     // namespaces must already exist (create_namespace checks the parent).
     match state.db.create_namespace(claims.org_id, &path).await {
         Ok(ns) => {
-            let _ = state
-                .db
-                .write_audit(
-                    Some(claims.org_id),
-                    claims.user_id,
-                    "vault_token",
-                    None,
+            state
+                .audit(
+                    &claims,
                     "namespace.create",
-                    Some("namespace"),
+                    "namespace",
                     Some(ns.id),
-                    Some(&ns.path),
-                    None,
+                    &ns.path,
                     serde_json::json!({}),
                 )
                 .await;
@@ -236,18 +231,13 @@ pub async fn ns_delete(
     };
     match state.db.delete_namespace(claims.org_id, &path).await {
         Ok(()) => {
-            let _ = state
-                .db
-                .write_audit(
-                    Some(claims.org_id),
-                    claims.user_id,
-                    "vault_token",
-                    None,
+            state
+                .audit(
+                    &claims,
                     "namespace.delete",
-                    Some("namespace"),
+                    "namespace",
                     None,
-                    Some(&path),
-                    None,
+                    &path,
                     serde_json::json!({}),
                 )
                 .await;
@@ -337,6 +327,16 @@ pub async fn token_create(
         // Never fall back to handing out the parent token as its own "child".
         Err(e) => return VaultError::internal(e.to_string()),
     };
+    state
+        .audit(
+            &claims,
+            "token.create",
+            "token",
+            None,
+            &claims.namespace,
+            serde_json::json!({"policies": policies, "ttl": ttl_seconds}),
+        )
+        .await;
 
     Json(AuthResponse {
         request_id: Uuid::new_v4().to_string(),
@@ -381,6 +381,17 @@ pub async fn kv_read(
         Err(e) if is_not_found(&e) => return VaultError::not_found(),
         Err(e) => return VaultError::internal(e.to_string()),
     };
+
+    state
+        .audit(
+            &claims,
+            "secret.read",
+            "secret",
+            Some(sv.secret.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount, "version": sv.version.version_num}),
+        )
+        .await;
 
     // Parse stored value as JSON key-value map (Vault KV v2 stores arbitrary JSON)
     let data: HashMap<String, Value> = match serde_json::from_slice(&sv.plaintext) {
@@ -443,19 +454,13 @@ pub async fn kv_write(
         Err(e) => return VaultError::internal(e.to_string()),
     };
 
-    // Audit
-    let _ = state
-        .db
-        .write_audit(
-            Some(claims.org_id),
-            claims.user_id,
-            "user",
-            None,
+    state
+        .audit(
+            &claims,
             "secret.write",
-            Some("secret"),
+            "secret",
             Some(sv.secret.id),
-            Some(&format!("{}{}", folder, name)),
-            None,
+            &format!("{folder}{name}"),
             serde_json::json!({"mount": mount, "version": sv.version.version_num}),
         )
         .await;
@@ -494,6 +499,16 @@ pub async fn kv_delete_latest(
     {
         return VaultError::internal(e.to_string());
     }
+    state
+        .audit(
+            &claims,
+            "secret.delete",
+            "secret",
+            Some(sv.secret.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount, "versions": [sv.version.version_num]}),
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -518,6 +533,16 @@ pub async fn kv_delete_versions(
     if let Err(e) = state.db.soft_delete_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
+    state
+        .audit(
+            &claims,
+            "secret.delete",
+            "secret",
+            Some(sv.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount, "versions": req.versions}),
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -542,6 +567,16 @@ pub async fn kv_undelete_versions(
     if let Err(e) = state.db.undelete_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
+    state
+        .audit(
+            &claims,
+            "secret.undelete",
+            "secret",
+            Some(sv.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount, "versions": req.versions}),
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -566,6 +601,16 @@ pub async fn kv_destroy_versions(
     if let Err(e) = state.db.destroy_versions(sv.id, &req.versions).await {
         return VaultError::internal(e.to_string());
     }
+    state
+        .audit(
+            &claims,
+            "secret.destroy",
+            "secret",
+            Some(sv.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount, "versions": req.versions}),
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -743,6 +788,16 @@ pub async fn kv_delete_all(
     if let Err(e) = state.store.purge(sv.id).await {
         return VaultError::internal(e.to_string());
     }
+    state
+        .audit(
+            &claims,
+            "secret.purge",
+            "secret",
+            Some(sv.id),
+            &format!("{folder}{name}"),
+            serde_json::json!({"mount": mount}),
+        )
+        .await;
     StatusCode::NO_CONTENT.into_response()
 }
 

@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::audit::{self, Actor, Target};
 use super::router::NativeState;
 use crate::api::vault::auth::{cookie_value, request_is_https, session_cookie};
 use crate::auth::oidc::{random_token, OidcIdentity, OidcProvider};
@@ -155,7 +156,7 @@ pub async fn callback(
         return fail("not_member", secure);
     }
 
-    let (user_id, org_id, email) = match resolve_user(&s.pool, &p, &identity).await {
+    let (user_id, org_id, email, linked) = match resolve_user(&s.pool, &p, &identity).await {
         Ok(u) => u,
         Err(Resolve::Refused(code)) => {
             tracing::info!("oidc[{id}]: {} refused: {code}", identity.subject);
@@ -190,6 +191,35 @@ pub async fn callback(
     let Some(cookie) = session_cookie(&token, ttl, secure || request_is_https(&headers)) else {
         return fail("failed", secure);
     };
+    let target = || Target {
+        kind: "user",
+        id: Some(user_id),
+        name: Some(&email),
+    };
+    if linked {
+        // An account now answers to this external identity: the one step where the
+        // provider's word (a verified email, or a mapped role) decides who someone is.
+        audit::record(
+            &s.pool,
+            Some(org_id),
+            Actor::user(user_id, &email),
+            "auth.identity_linked",
+            target(),
+            serde_json::json!({
+                "provider": id, "issuer": identity.issuer, "subject": identity.subject,
+            }),
+        )
+        .await;
+    }
+    audit::record(
+        &s.pool,
+        Some(org_id),
+        Actor::user(user_id, &email),
+        "auth.login",
+        target(),
+        serde_json::json!({ "provider": id, "acr": identity.acr }),
+    )
+    .await;
     let mut r = redirect("/ui/login?oidc=ok");
     r.headers_mut().append(SET_COOKIE, cookie);
     r.headers_mut()
@@ -227,7 +257,7 @@ async fn resolve_user(
     pool: &sqlx::PgPool,
     p: &OidcProvider,
     id: &OidcIdentity,
-) -> Result<(Uuid, Uuid, String), Resolve> {
+) -> Result<(Uuid, Uuid, String, bool), Resolve> {
     let linked = sqlx::query(
         "SELECT u.id, u.org_id, u.email, u.is_active
          FROM external_identities e JOIN users u ON u.id = e.user_id
@@ -306,7 +336,7 @@ async fn finish(
     email: String,
     id: &OidcIdentity,
     link: bool,
-) -> Result<(Uuid, Uuid, String), Resolve> {
+) -> Result<(Uuid, Uuid, String, bool), Resolve> {
     if link {
         // A concurrent first login for the same identity is harmless.
         sqlx::query(
@@ -330,5 +360,5 @@ async fn finish(
         .bind(user_id)
         .execute(pool)
         .await?;
-    Ok((user_id, org_id, email))
+    Ok((user_id, org_id, email, link))
 }

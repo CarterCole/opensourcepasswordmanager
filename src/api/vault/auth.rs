@@ -28,6 +28,10 @@ pub struct VaultClaims {
     /// When this credential stops working by itself (Unix seconds); `None` = never.
     /// A token created from it may not outlive it.
     pub expires_at: Option<i64>,
+    /// What kind of credential this is, for the audit log: `root` (the dev root
+    /// token), `api_key`, or `token` (a session or a created token; `user_id` is then
+    /// the user or API key behind it).
+    pub actor_type: &'static str,
 }
 
 /// Shared state available to vault handlers
@@ -43,6 +47,42 @@ pub struct VaultState {
     pub pg_pool: Option<sqlx::PgPool>,
     /// JWT session service for issuing/validating child tokens
     pub sessions: Arc<crate::auth::SessionService>,
+}
+
+impl VaultState {
+    /// Record what `claims` did in the audit log.
+    ///
+    /// Best effort: the action has already happened (or been refused) when this is
+    /// called, so a failure to write the entry is logged and does not change the
+    /// response.
+    pub async fn audit(
+        &self,
+        claims: &VaultClaims,
+        action: &str,
+        resource_type: &str,
+        resource_id: Option<Uuid>,
+        resource_name: &str,
+        metadata: serde_json::Value,
+    ) {
+        if let Err(e) = self
+            .db
+            .write_audit(
+                Some(claims.org_id),
+                claims.user_id,
+                claims.actor_type,
+                None,
+                action,
+                Some(resource_type),
+                resource_id,
+                Some(resource_name),
+                None,
+                metadata,
+            )
+            .await
+        {
+            tracing::error!("audit log: could not record {action} on {resource_name}: {e}");
+        }
+    }
 }
 
 /// Name of the httpOnly session cookie set by the web UI login.
@@ -95,6 +135,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 namespace: String::new(),
                 policies: vec!["root".to_string()],
                 expires_at: None,
+                actor_type: "root",
             });
         }
     }
@@ -118,6 +159,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 namespace: String::new(),
                 policies: jwt.roles,
                 expires_at: i64::try_from(jwt.exp).ok(),
+                actor_type: "token",
             });
         }
     }
@@ -134,6 +176,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
                 namespace: String::new(),
                 policies,
                 expires_at: resolved.expires_at.map(|t| t.timestamp()),
+                actor_type: "api_key",
             });
         }
     }

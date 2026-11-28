@@ -30,6 +30,7 @@ struct MemStore {
     /// vault mounts
     mounts: Vec<VaultMount>,
     namespaces: Vec<Namespace>,
+    audits: Vec<AuditLog>,
 }
 
 #[derive(Clone, Default)]
@@ -40,6 +41,12 @@ pub struct MemBackend {
 impl MemBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Everything written to the audit log so far, oldest first.
+    #[allow(dead_code)]
+    pub fn audits(&self) -> Vec<AuditLog> {
+        self.inner.lock().unwrap().audits.clone()
     }
 }
 
@@ -373,17 +380,34 @@ impl SecretBackend for MemBackend {
 
     async fn write_audit(
         &self,
-        _org_id: Option<Uuid>,
-        _actor_id: Option<Uuid>,
-        _actor_type: &str,
-        _actor_email: Option<&str>,
-        _action: &str,
-        _resource_type: Option<&str>,
-        _resource_id: Option<Uuid>,
-        _resource_name: Option<&str>,
-        _ip: Option<&str>,
-        _metadata: serde_json::Value,
+        org_id: Option<Uuid>,
+        actor_id: Option<Uuid>,
+        actor_type: &str,
+        actor_email: Option<&str>,
+        action: &str,
+        resource_type: Option<&str>,
+        resource_id: Option<Uuid>,
+        resource_name: Option<&str>,
+        ip: Option<&str>,
+        metadata: serde_json::Value,
     ) -> DbResult<()> {
+        let mut store = self.inner.lock().unwrap();
+        let id = store.audits.len() as i64 + 1;
+        store.audits.push(AuditLog {
+            id,
+            org_id,
+            actor_id,
+            actor_type: Some(actor_type.into()),
+            actor_email: actor_email.map(Into::into),
+            action: action.into(),
+            resource_type: resource_type.map(Into::into),
+            resource_id,
+            resource_name: resource_name.map(Into::into),
+            ip_address: ip.map(Into::into),
+            user_agent: None,
+            metadata,
+            ts: Utc::now(),
+        });
         Ok(())
     }
 
@@ -544,13 +568,22 @@ pub fn test_kek_env() {
 }
 
 pub fn make_app_state() -> opensourcepasswordmanager::api::common::AppState {
+    make_app_state_with_backend().0
+}
+
+/// The shim state plus its in-memory backend, to inspect what was recorded
+/// (for example [`MemBackend::audits`]).
+#[allow(dead_code)]
+pub fn make_app_state_with_backend(
+) -> (opensourcepasswordmanager::api::common::AppState, MemBackend) {
     test_kek_env();
-    let backend: Arc<dyn SecretBackend> = Arc::new(MemBackend::new());
+    let mem = MemBackend::new();
+    let backend: Arc<dyn SecretBackend> = Arc::new(mem.clone());
     let crypto = Arc::new(CryptoEngine::from_env().unwrap());
     let store = Arc::new(SecretStore::new(backend.clone(), crypto));
     let sessions =
         Arc::new(opensourcepasswordmanager::auth::SessionService::from_secret("test-jwt-secret"));
-    opensourcepasswordmanager::api::common::AppState {
+    let state = opensourcepasswordmanager::api::common::AppState {
         store,
         db: backend,
         dev_root_token: Some("test-token".into()),
@@ -558,17 +591,28 @@ pub fn make_app_state() -> opensourcepasswordmanager::api::common::AppState {
         default_env_id: Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
         pg_pool: None,
         sessions,
-    }
+    };
+    (state, mem)
 }
 
 pub fn make_vault_state() -> opensourcepasswordmanager::api::vault::auth::VaultState {
+    make_vault_state_with_backend().0
+}
+
+/// The Vault state plus its in-memory backend (see [`make_app_state_with_backend`]).
+#[allow(dead_code)]
+pub fn make_vault_state_with_backend() -> (
+    opensourcepasswordmanager::api::vault::auth::VaultState,
+    MemBackend,
+) {
     test_kek_env();
-    let backend: Arc<dyn SecretBackend> = Arc::new(MemBackend::new());
+    let mem = MemBackend::new();
+    let backend: Arc<dyn SecretBackend> = Arc::new(mem.clone());
     let crypto = Arc::new(CryptoEngine::from_env().unwrap());
     let store = Arc::new(SecretStore::new(backend.clone(), crypto));
     let sessions =
         Arc::new(opensourcepasswordmanager::auth::SessionService::from_secret("test-jwt-secret"));
-    opensourcepasswordmanager::api::vault::auth::VaultState {
+    let state = opensourcepasswordmanager::api::vault::auth::VaultState {
         store,
         db: backend,
         dev_root_token: Some("test-token".into()),
@@ -576,7 +620,8 @@ pub fn make_vault_state() -> opensourcepasswordmanager::api::vault::auth::VaultS
         default_env_id: Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
         pg_pool: None,
         sessions,
-    }
+    };
+    (state, mem)
 }
 
 // ── HTTP helpers ────────────────────────────────────────────────────────────

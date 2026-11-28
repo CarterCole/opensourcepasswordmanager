@@ -118,6 +118,19 @@ pub async fn register_finish(
     {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    super::audit::record(
+        &s.pool,
+        Uuid::parse_str(&claims.org).ok(),
+        super::audit::Actor::of(&claims),
+        "passkey.register",
+        super::audit::Target {
+            kind: "user",
+            id: Some(uid),
+            name: None,
+        },
+        json!({ "passkeys": creds.len() }),
+    )
+    .await;
     (
         StatusCode::CREATED,
         Json(json!({"registered": true, "passkeys": creds.len()})),
@@ -196,7 +209,22 @@ pub async fn login_finish(
         .sessions
         .issue(uid, org, &body.email, roles, true, 86400 * 7)
     {
-        Ok(t) => Json(json!({"token": t, "token_type": "Bearer"})).into_response(),
+        Ok(t) => {
+            super::audit::record(
+                &s.pool,
+                Some(org),
+                super::audit::Actor::user(uid, &body.email),
+                "auth.login",
+                super::audit::Target {
+                    kind: "user",
+                    id: Some(uid),
+                    name: Some(&body.email),
+                },
+                json!({ "provider": "passkey" }),
+            )
+            .await;
+            Json(json!({"token": t, "token_type": "Bearer"})).into_response()
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
