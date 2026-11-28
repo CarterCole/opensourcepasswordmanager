@@ -50,6 +50,56 @@ pub fn is_root(policies: &[String]) -> bool {
         .any(|p| matches!(p.trim(), "root" | "owner" | "admin" | "sudo"))
 }
 
+/// True if a token holding `parent` may create a child holding `requested`: the
+/// child could then do nothing the parent cannot. Anything unclear is refused.
+pub fn can_delegate(parent: &[String], requested: &str) -> bool {
+    let wanted = requested.trim();
+    if is_root(parent) || parent.iter().any(|p| p.trim() == wanted) {
+        return true;
+    }
+    match wanted {
+        "deny" => !parent.is_empty(),
+        // Also opens namespace listing, which no set of path rules does.
+        "reader" | "read-only" | "readonly" | "default" => covers_default(parent),
+        _ => split_rule(wanted).is_some_and(|(caps, glob)| {
+            // Every capability asked for must be a real one (a typo is refused) and
+            // held on every path the requested glob can match.
+            caps.split(',').all(|c| {
+                Capability::parse(c)
+                    .is_some_and(|cap| parent.iter().any(|p| policy_covers(p, cap, glob)))
+            })
+        }),
+    }
+}
+
+/// True if `policy` grants `cap` on every path `glob` matches.
+fn policy_covers(policy: &str, cap: Capability, glob: &str) -> bool {
+    match split_rule(policy.trim()) {
+        Some((_, own)) => {
+            // `policy_allows` on the rule's own glob checks just the capability.
+            policy_allows(policy, own.strip_suffix('*').unwrap_or(own), cap)
+                && glob_covers(own, glob)
+        }
+        // A built-in (or something meaningless, which grants nothing): no path part.
+        None => policy_allows(policy, "", cap),
+    }
+}
+
+/// True if every path matched by `inner` is also matched by `outer`.
+fn glob_covers(outer: &str, inner: &str) -> bool {
+    match outer.strip_suffix('*') {
+        Some(prefix) => inner.strip_suffix('*').unwrap_or(inner).starts_with(prefix),
+        None => outer == inner,
+    }
+}
+
+/// Split an inline rule `"<caps> <path-glob>"`; `None` for anything else.
+fn split_rule(policy: &str) -> Option<(&str, &str)> {
+    let (caps, glob) = policy.split_once(char::is_whitespace)?;
+    let glob = glob.trim();
+    (!glob.is_empty()).then_some((caps, glob))
+}
+
 /// True if the policy set holds a built-in that already reads every path, so
 /// handing a child the `default` policy cannot widen its access.
 pub fn covers_default(policies: &[String]) -> bool {
@@ -73,12 +123,9 @@ fn policy_allows(policy: &str, path: &str, cap: Capability) -> bool {
         "deny" | "" => false,
         _ => {
             // Inline rule: "caps glob", e.g. "read,list,update secret/app/*"
-            let mut it = p.splitn(2, char::is_whitespace);
-            let caps = it.next().unwrap_or("");
-            let glob = it.next().unwrap_or("").trim();
-            if glob.is_empty() {
+            let Some((caps, glob)) = split_rule(p) else {
                 return false;
-            }
+            };
             let cap_ok = caps
                 .split(',')
                 .filter_map(Capability::parse)
@@ -146,6 +193,57 @@ mod tests {
             assert!(!covers_default(&[p.into()]), "{p}");
         }
         assert!(!covers_default(&[]));
+    }
+
+    #[test]
+    fn delegation_never_exceeds_the_parent() {
+        // Whatever may be delegated, the child holds no capability on any path that
+        // its parent lacks.
+        let policies = [
+            "developer",
+            "reader",
+            "deny",
+            "",
+            "read *",
+            "read secret/*",
+            "read,update secret/a*",
+            "read,update,destroy secret/a/b",
+            "list secret/a",
+            "delete secret/a/*",
+            "bogus",
+            "read",
+            "read, list secret/a",
+        ];
+        let paths = [
+            "",
+            "x",
+            "secret/",
+            "secret/a",
+            "secret/a/",
+            "secret/a/b",
+            "secret/ab",
+        ];
+        let caps = [Read, Create, Update, Delete, List, Destroy];
+        for a in policies {
+            for b in policies {
+                let parent = vec![a.to_string(), b.to_string()];
+                for wanted in policies {
+                    if !can_delegate(&parent, wanted) {
+                        continue;
+                    }
+                    for path in paths {
+                        for cap in caps {
+                            assert!(
+                                !allows(&[wanted.to_string()], path, cap)
+                                    || allows(&parent, path, cap),
+                                "{parent:?} -> {wanted:?} gains {cap:?} on {path:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!can_delegate(&[], "deny"));
     }
 
     #[test]
