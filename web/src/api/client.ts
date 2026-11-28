@@ -22,6 +22,24 @@ function setAuthed(v: boolean) {
   }
 }
 
+/** A non-2xx response. `detail` is the server's `error` text when it sent one. */
+export class ApiError extends Error {
+  status: number
+  detail: string
+
+  constructor(status: number, body: string) {
+    super(`HTTP ${status}: ${body}`)
+    this.status = status
+    this.detail = body
+    try {
+      const parsed = JSON.parse(body)
+      if (typeof parsed?.error === 'string') this.detail = parsed.error
+    } catch {
+      /* not JSON: keep the raw text */
+    }
+  }
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...options,
@@ -32,14 +50,17 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     },
   })
 
-  if (res.status === 401 || res.status === 403) {
+  // The native API (/api/v1) refuses some working sessions (the dev root token,
+  // namespace tokens) and answers 403 to non-admins, so it says nothing about
+  // whether the session is gone.
+  if ((res.status === 401 || res.status === 403) && !path.startsWith('/api/v1/')) {
     // Session is gone/invalid — drop the local flag so routing sends us to login.
     setAuthed(false)
   }
 
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
-    throw new Error(`HTTP ${res.status}: ${text}`)
+    throw new ApiError(res.status, text)
   }
 
   // Some DELETE endpoints return empty body
@@ -223,6 +244,59 @@ export function destroyVersions(mount: string, path: string, versions: number[])
     method: 'PUT',
     body: JSON.stringify({ versions }),
   })
+}
+
+// ── API keys ──────────────────────────────────────────────────────────────────
+
+export interface CurrentUser {
+  user_id: string
+  email: string
+  org_id: string
+  roles: string[]
+}
+
+export function currentUser(): Promise<CurrentUser> {
+  return request<CurrentUser>('/api/v1/auth/me')
+}
+
+export type KeyRole = 'owner' | 'admin' | 'developer' | 'reader'
+
+export interface ApiKeyMeta {
+  id: string
+  name: string
+  prefix: string
+  role: KeyRole | null
+  expires_at: string | null
+  last_used_at: string | null
+  created_at: string
+}
+
+export function listApiKeys(): Promise<ApiKeyMeta[]> {
+  return request<{ keys: ApiKeyMeta[] }>('/api/v1/keys').then((r) => r.keys)
+}
+
+export interface CreateApiKey {
+  name: string
+  role: KeyRole
+  expires_at: string | null
+}
+
+export interface CreatedApiKey {
+  id: string
+  name: string
+  /** The full secret. The server returns it only here. */
+  key: string
+}
+
+export function createApiKey(body: CreateApiKey): Promise<CreatedApiKey> {
+  return request<CreatedApiKey>('/api/v1/keys', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function revokeApiKey(id: string): Promise<void> {
+  return request<void>(`/api/v1/keys/${id}`, { method: 'DELETE' })
 }
 
 // ── Audit ─────────────────────────────────────────────────────────────────────
