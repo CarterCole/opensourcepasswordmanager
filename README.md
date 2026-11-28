@@ -215,9 +215,20 @@ On the Vault API, permanently deleting a secret and all its versions
 `delete`. Creating and deleting namespaces needs `owner` or `admin`; listing and reading
 them needs `reader`, `developer` or higher (path rules do not grant it).
 
-`auth/token/create` never widens access: a token that is not `owner` or `admin` can hand
-on only policies it holds. Asking for anything else yields `default` if the parent can
-already read everything, and `deny` otherwise.
+`auth/token/create` never widens access. A token that is not `owner` or `admin` can ask
+for policies it holds, or for narrower rules: each capability in a requested rule must be
+granted by the parent on every path that rule can match. So `developer` can create a token
+for `read secret/app/db`, and one holding `read,list secret/app/*` can create one for
+`read secret/app/prod/*`. If any requested policy goes further, the request fails with 403
+and no token is created. A request naming no policies yields `default` if the parent can
+already read everything, and fails with 403 otherwise. The built-ins `reader` and
+`default` need a parent that holds a read-everything built-in (they also open namespace
+listing), and `developer` needs `developer`, `owner` or `admin`.
+
+`ttl` is a number of seconds or a duration such as `"90s"`, `"15m"`, `"2h"`, `"1d"` or
+`"1h30m"`; it defaults to one hour. An unreadable `ttl`, an unknown field, or an option
+that is not implemented (including `num_uses`: tokens cannot be use-limited) fails with
+400 rather than being ignored.
 
 The cloud-compatible APIs need the same capabilities as the Vault API, on the Vault path
 of the secret they name. Any write, including a create, needs `update`.

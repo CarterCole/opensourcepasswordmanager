@@ -84,7 +84,16 @@ These are documented so operators can make informed decisions:
   API and the shims. If you rely on a key created without a role, create a new one
   with `"role": "reader"` (or higher).
 - **`auth/token/create` no longer widens access.** A path-scoped or `deny` token
-  could request a child holding `default`; it now gets `deny`.
+  could request a child holding `default`.
+- **Asking for a narrow token no longer yields a broad one.** Up to 0.2.5, a
+  `developer` or `reader` token that requested a path rule such as
+  `read secret/app/db` received `default` (read and list on everything) with a
+  success status. Rules within the parent's access are now granted as written, and
+  anything else fails with 403. Tokens created this way keep `default` until they
+  expire; revoke the API key or deactivate the user that made them to cut them off.
+- **`auth/token/create` no longer ignores what it cannot do.** `num_uses` was dropped,
+  giving an unlimited-use token, and a `ttl` such as `15m` silently became one hour.
+  Duration strings are now read, and anything else unsupported fails with 400.
 - A Cloudflare store listing no longer includes secrets of other stores whose
   names start with the same characters.
 - **Namespace administration needs owner or admin.** Any token, however narrow,

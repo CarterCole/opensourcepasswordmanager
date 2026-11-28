@@ -5,6 +5,7 @@ use crate::api::vault::{
     types::*,
 };
 use axum::{
+    extract::rejection::JsonRejection,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -266,6 +267,42 @@ const DEFAULT_TOKEN_TTL_SECS: i64 = 3600;
 /// Longest lifetime of a created token: 32 days, Vault's default maximum TTL.
 pub const MAX_TOKEN_TTL_SECS: i64 = 32 * 86400;
 
+/// A requested `ttl` in seconds: a whole number, or a string of `<n><unit>` parts
+/// (`s`, `m`, `h`, `d`) like `"1h30m"`, or bare seconds. `null` and `""` mean unset
+/// (0). `None` for anything else, so a mistake is reported rather than replaced.
+fn parse_ttl(ttl: &Value) -> Option<i64> {
+    let text = match ttl {
+        Value::Null => return Some(0),
+        Value::Number(n) => return n.as_i64().filter(|n| *n >= 0),
+        Value::String(s) => s.as_str(),
+        _ => return None,
+    };
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return if text.is_empty() {
+            Some(0)
+        } else {
+            text.parse().ok()
+        };
+    }
+    let mut total: i64 = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        let number: i64 = rest[..digits].parse().ok()?;
+        let mut tail = rest[digits..].chars();
+        let unit = match tail.next()? {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        total = total.checked_add(number.checked_mul(unit)?)?;
+        rest = tail.as_str();
+    }
+    Some(total)
+}
+
 /// How long a created token lives: what was asked for, but never longer than
 /// [`MAX_TOKEN_TTL_SECS`] and never past the moment its parent expires
 /// (`parent_remaining`, in seconds; `None` for a parent that does not expire).
@@ -282,14 +319,24 @@ fn child_ttl(requested: Option<i64>, parent_remaining: Option<i64>) -> Option<i6
 pub async fn token_create(
     State(state): State<VaultState>,
     Extension(claims): Extension<VaultClaims>,
-    Json(req): Json<TokenCreateRequest>,
+    req: Result<Json<TokenCreateRequest>, JsonRejection>,
 ) -> Response {
+    let req = match req {
+        Ok(Json(r)) => r,
+        Err(e) => return VaultError::bad_request(e.body_text()),
+    };
+    if let Some(why) = req.unsupported() {
+        return VaultError::bad_request(why);
+    }
     // A session that ends in 12 hours must not be able to mint a token that lasts
     // for years: the child stops when the parent would have.
-    let requested_ttl = req
-        .ttl
-        .as_deref()
-        .and_then(|s| s.trim_end_matches('s').parse::<i64>().ok());
+    let requested_ttl = match req.ttl.as_ref().map(parse_ttl) {
+        None => None,
+        Some(Some(seconds)) => Some(seconds),
+        Some(None) => return VaultError::bad_request(
+            "invalid ttl: give seconds or a duration such as \"90s\", \"15m\", \"2h\" or \"1d\"",
+        ),
+    };
     let parent_remaining = claims.expires_at.map(|exp| exp - Utc::now().timestamp());
     let Some(ttl_seconds) = child_ttl(requested_ttl, parent_remaining) else {
         return VaultError::resp(
@@ -298,29 +345,33 @@ pub async fn token_create(
         );
     };
 
-    let requested = if req.policies.is_empty() {
+    // The child holds exactly what was asked for, or no token is made: quietly
+    // substituting another policy once handed callers more than they requested.
+    let policies = if req.policies.is_empty() {
+        if !crate::auth::policy::covers_default(&claims.policies) {
+            return VaultError::resp(
+                StatusCode::FORBIDDEN,
+                "permission denied: this token cannot create a `default` child; name the policies",
+            );
+        }
         vec!["default".to_string()]
     } else {
-        req.policies.clone()
-    };
-
-    // Prevent privilege escalation: a non-root token may only delegate policies
-    // it already holds. Root tokens (dev token, owner/admin) may delegate freely.
-    let policies = if crate::auth::policy::is_root(&claims.policies) {
-        requested
-    } else {
-        let subset: Vec<String> = requested
-            .into_iter()
-            .filter(|p| claims.policies.contains(p))
+        let refused: Vec<&str> = req
+            .policies
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !crate::auth::policy::can_delegate(&claims.policies, p))
             .collect();
-        if !subset.is_empty() {
-            subset
-        } else if crate::auth::policy::covers_default(&claims.policies) {
-            vec!["default".to_string()]
-        } else {
-            // A path-scoped parent must not get a child that reads everything.
-            vec!["deny".to_string()]
+        if !refused.is_empty() {
+            return VaultError::resp(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission denied: child policies must be within the token's own; \
+                     not held: {refused:?}"
+                ),
+            );
         }
+        req.policies.clone()
     };
 
     let user_id = claims.user_id.unwrap_or_else(Uuid::new_v4);

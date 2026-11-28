@@ -635,8 +635,7 @@ async fn reader_child_token_cannot_write_but_can_read() {
 #[tokio::test]
 async fn child_token_cannot_escalate_policies() {
     let app = app();
-    // A reader token tries to mint a root child — the delegated policy is
-    // filtered down (no escalation), so the child still cannot write.
+    // A reader token tries to mint a root child: refused, with no token at all.
     let (_s, body) = common::call(
         app.clone(),
         ns_req(
@@ -658,20 +657,9 @@ async fn child_token_cannot_escalate_policies() {
             serde_json::to_vec(&json!({"policies": ["root"]})).unwrap(),
         ))
         .unwrap();
-    let (_s, body2) = common::call(app.clone(), esc).await;
-    let child = body2["auth"]["client_token"].as_str().unwrap().to_string();
-
-    // The escalated child still cannot write.
-    let w = axum::http::Request::builder()
-        .method("POST")
-        .uri("/secret/data/x")
-        .header("X-Vault-Token", &child)
-        .header("Content-Type", "application/json")
-        .body(axum::body::Body::from(
-            serde_json::to_vec(&json!({"data": {"a": "b"}})).unwrap(),
-        ))
-        .unwrap();
-    assert_eq!(common::call(app, w).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = common::call(app, esc).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["auth"].is_null(), "{body}");
 }
 
 // ── created tokens cannot outlive their parent ────────────────────────────────

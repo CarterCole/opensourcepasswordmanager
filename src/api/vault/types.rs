@@ -121,12 +121,44 @@ pub struct UserpassLoginRequest {
     pub password: String,
 }
 
+/// Unknown fields are refused: a caller must never believe an option such as a use
+/// limit was applied when it was ignored. The fields after `display_name` are ones
+/// Vault clients send by default, accepted only with values that ask for nothing.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenCreateRequest {
     #[serde(default)]
     pub policies: Vec<String>,
-    pub ttl: Option<String>,
+    /// Seconds, or a duration string such as `"15m"`.
+    pub ttl: Option<serde_json::Value>,
     pub display_name: Option<String>,
+    pub num_uses: Option<i64>,
+    /// Ignored: the response says the token is not renewable.
+    pub renewable: Option<bool>,
+    #[serde(rename = "type")]
+    pub token_type: Option<String>,
+    pub entity_alias: Option<String>,
+    pub no_parent: Option<bool>,
+    pub no_default_policy: Option<bool>,
+}
+
+impl TokenCreateRequest {
+    /// Why this request asks for something that is not implemented, if it does.
+    pub fn unsupported(&self) -> Option<&'static str> {
+        if self.num_uses.is_some_and(|n| n != 0) {
+            Some("num_uses is not supported; tokens cannot be use-limited")
+        } else if !matches!(self.token_type.as_deref(), None | Some("" | "service")) {
+            Some("only service tokens are supported")
+        } else if self.entity_alias.as_deref().is_some_and(|a| !a.is_empty()) {
+            Some("entity_alias is not supported")
+        } else if self.no_parent == Some(true) {
+            Some("orphan tokens (no_parent) are not supported")
+        } else if self.no_default_policy == Some(true) && self.policies.is_empty() {
+            Some("no_default_policy needs the policies to be named")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Serialize)]
