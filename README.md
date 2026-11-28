@@ -207,7 +207,7 @@ OpenID Connect login starts this way, unless a
 roles and roles assigned here are ignored. Give an API key a `role` when you create it;
 give a user one with `PUT /api/v1/users/{id}/roles/{role}` (and take it back with
 `DELETE` on the same path), then have them sign in again. Only an owner can grant or
-remove `owner`, create an owner API key, or deactivate an owner.
+remove `owner`, create or revoke an owner API key, or deactivate an owner.
 
 A created token never outlives what made it. Its lifetime is the `ttl` asked for (one
 hour by default), at most 32 days, and never past the end of the session or the expiry

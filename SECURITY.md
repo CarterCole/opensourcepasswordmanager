@@ -72,6 +72,7 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **Only an owner can revoke an owner API key.** Up to 0.2.6 an `admin` could.
 - **Other sites can no longer drive the API from a browser.** Every response used to
   carry permissive CORS headers. Now none are sent unless `SECRETD_CORS_ORIGINS`
   lists exact origins, and never with credentials. If you call the API from a web

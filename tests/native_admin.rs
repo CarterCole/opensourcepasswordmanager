@@ -205,6 +205,22 @@ async fn administration_is_gated_and_recorded() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
+    // ...and only an owner can revoke an owner key.
+    let (s, body) = call(&app, "POST", "/api/v1/keys", Some(&owner), key("owner")).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let owner_key_id = body["id"].as_str().unwrap().to_string();
+    let owner_key = body["key"].as_str().unwrap().to_string();
+    let revoke = format!("/api/v1/keys/{owner_key_id}");
+    let (s, body) = call(&app, "DELETE", &revoke, Some(&admin), json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    // The refusal left the key working.
+    let (s, _) = call(&app, "GET", "/api/v1/keys", Some(&owner_key), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, "DELETE", &revoke, Some(&owner), json!({})).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&app, "GET", "/api/v1/keys", Some(&owner_key), json!({})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
     // A token confined to a namespace does not administer the organization.
     let confined = sessions
         .issue_in_namespace(admin_id, org, "", vec!["admin".into()], true, 600, "team-a")
@@ -273,6 +289,8 @@ async fn administration_is_gated_and_recorded() {
             ("user.deactivate", Some(admin_id)),
             ("apikey.create", Some(admin_id)),
             ("apikey.revoke", Some(admin_id)),
+            ("apikey.create", Some(owner_id)),
+            ("apikey.revoke", Some(owner_id)),
         ]
     );
     assert!(recorded[..5]

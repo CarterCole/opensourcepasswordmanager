@@ -237,6 +237,7 @@ export default function ApiKeys() {
     }
   }
 
+  const isOwner = me.data?.roles.includes('owner') ?? false
   const problem = keys.error ? loadProblem(keys.error) : null
   const rows = keys.data ?? []
 
@@ -259,7 +260,7 @@ export default function ApiKeys() {
 
         {showCreate && keys.isSuccess && (
           <CreateKeyForm
-            canCreateOwner={me.data?.roles.includes('owner') ?? false}
+            canCreateOwner={isOwner}
             onCreated={(key) => {
               setCreated(key)
               setShowCreate(false)
@@ -305,6 +306,7 @@ export default function ApiKeys() {
               <tbody>
                 {rows.map((key) => {
                   const expired = key.expires_at !== null && new Date(key.expires_at) <= new Date()
+                  const ownerOnly = key.role === 'owner' && !isOwner
                   return (
                     <tr key={key.id}>
                       <td>{key.name}</td>
@@ -321,9 +323,9 @@ export default function ApiKeys() {
                       <td>
                         <button
                           onClick={() => confirmRevoke(key)}
-                          disabled={revoke.isPending}
-                          className="text-muted hover:text-danger disabled:opacity-50 transition-colors"
-                          title="Revoke key"
+                          disabled={revoke.isPending || ownerOnly}
+                          className="text-muted hover:text-danger disabled:opacity-50 disabled:hover:text-muted disabled:cursor-not-allowed transition-colors"
+                          title={ownerOnly ? 'Only an owner can revoke an owner key' : 'Revoke key'}
                           aria-label={`Revoke ${key.name}`}
                         >
                           <Trash2 size={14} />

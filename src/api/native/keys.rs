@@ -225,6 +225,35 @@ pub async fn revoke_key(
     axum::Extension(claims): axum::Extension<Claims>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
+    // As with creating one: an admin must not take an owner key away. A key's role
+    // never changes, so checking before the update cannot be raced.
+    if !super::users::is_owner(&claims) {
+        let owner_key = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM api_keys ak JOIN roles r ON r.id = ak.role_id
+                            WHERE ak.id = $1 AND ak.revoked_at IS NULL AND r.name = 'owner')",
+        )
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await;
+        match owner_key {
+            Ok(false) => {}
+            Ok(true) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "only an owner can revoke an owner key"})),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        }
+    }
+
     let result =
         sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
             .bind(id)
