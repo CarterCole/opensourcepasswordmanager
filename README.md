@@ -1,3 +1,5 @@
+![SECRETD](.github/banner.png)
+
 # secretd
 
 An open-source secrets manager written in Rust. One server speaks several
