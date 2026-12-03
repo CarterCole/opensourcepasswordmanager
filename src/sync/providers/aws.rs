@@ -39,6 +39,7 @@ impl AwsProvider {
             .header("Content-Type", "application/x-amz-json-1.1")
             .header("Authorization", self.auth_header())
             .json(&serde_json::json!({}))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -82,6 +83,7 @@ impl AwsProvider {
             .header("Content-Type", "application/x-amz-json-1.1")
             .header("Authorization", self.auth_header())
             .json(&serde_json::json!({ "SecretId": name }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -103,6 +105,7 @@ impl AwsProvider {
             .header("Content-Type", "application/x-amz-json-1.1")
             .header("Authorization", self.auth_header())
             .json(&serde_json::json!({ "SecretId": name, "SecretString": value }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
 
@@ -113,6 +116,7 @@ impl AwsProvider {
                 .header("Content-Type", "application/x-amz-json-1.1")
                 .header("Authorization", self.auth_header())
                 .json(&serde_json::json!({ "Name": name, "SecretString": value }))
+                .headers(crate::telemetry::trace_headers())
                 .send()
                 .await?;
         }
@@ -130,6 +134,7 @@ impl AwsProvider {
                 "SecretId": name,
                 "ForceDeleteWithoutRecovery": true,
             }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
         Ok(())

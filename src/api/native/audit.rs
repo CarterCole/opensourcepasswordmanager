@@ -52,6 +52,7 @@ pub struct Target<'a> {
 
 /// Record `action`. Best effort: the action has already happened, so a failure to
 /// write the entry is logged and does not change the response.
+#[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "write_audit"))]
 pub async fn record(
     pool: &sqlx::PgPool,
     org_id: Option<Uuid>,
@@ -78,6 +79,9 @@ pub async fn record(
     .execute(pool)
     .await;
     if let Err(e) = written {
-        tracing::error!("audit log: could not record {action}: {e}");
+        tracing::error!(
+            "audit log: could not record {action}: {}",
+            crate::telemetry::error_chain(&e)
+        );
     }
 }

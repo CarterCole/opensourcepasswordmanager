@@ -1,19 +1,20 @@
-use opensourcepasswordmanager::{api, auth, config, core, db, ui};
+use opensourcepasswordmanager::{api, auth, config, core, db, telemetry, ui};
 
 use anyhow::{Context, Result};
 use axum::Router;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::WithExportConfig as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer,
+};
 use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    let otel = init_telemetry(&config::TelemetryConfig::from_env()?)?;
 
     let cfg = config::Config::from_env()?;
     let listen_addr = cfg.listen_addr.clone();
@@ -192,12 +193,187 @@ async fn main() -> Result<()> {
     if let Some(cors) = cors {
         app = app.layer(cors);
     }
+    // Outermost, so every request (CORS preflights included) gets a span and
+    // counts towards the request-duration histogram. Only with telemetry on.
+    if otel.is_some() {
+        app = app.layer(axum::middleware::from_fn(telemetry::http_server_span));
+    }
 
     let addr: SocketAddr = listen_addr.parse().context("invalid listen addr")?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on {addr}");
-    axum::serve(listener, app).await?;
+    match otel {
+        // Shut down gracefully on SIGINT/SIGTERM so buffered telemetry is flushed.
+        Some(otel) => {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+            tracing::info!("shutting down");
+            otel.shutdown();
+        }
+        None => axum::serve(listener, app).await?,
+    }
     Ok(())
+}
+
+// ── Telemetry ─────────────────────────────────────────────────────────────────
+
+/// The `tracing` filter for stdout, as before telemetry existed: `RUST_LOG`, or
+/// `info`. Spans made only for export are kept out of it, so stdout reads the
+/// same with telemetry on or off.
+fn stdout_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info".into())
+        .add_directive(
+            format!("{}=off", telemetry::SPAN_TARGET)
+                .parse()
+                .expect("static directive"),
+        )
+}
+
+/// Crates the exporters themselves use. Their events must not reach the OTel
+/// log bridge, or exporting a log would log, which would be exported, and so on.
+const EXPORTER_CRATES: &[&str] = &[
+    "opentelemetry",
+    "opentelemetry_sdk",
+    "opentelemetry_otlp",
+    "opentelemetry_http",
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "h2",
+    "tonic",
+    "tower",
+];
+
+/// The OTel providers, kept so their batches can be flushed at shutdown.
+struct OtelState {
+    tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    meter_provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+    logger_provider: opentelemetry_sdk::logs::SdkLoggerProvider,
+}
+
+impl OtelState {
+    fn shutdown(self) {
+        // Nothing is left to log to but stderr: the subscriber feeds these providers.
+        for (what, r) in [
+            ("traces", self.tracer_provider.shutdown()),
+            ("metrics", self.meter_provider.shutdown()),
+            ("logs", self.logger_provider.shutdown()),
+        ] {
+            if let Err(e) = r {
+                eprintln!("telemetry: flushing {what} failed: {e}");
+            }
+        }
+    }
+}
+
+/// Installs the global `tracing` subscriber. With telemetry off it is exactly
+/// the subscriber secretd always had. With it on, the same stdout layer is kept
+/// and spans, metrics and logs are also exported over OTLP/HTTP.
+fn init_telemetry(cfg: &config::TelemetryConfig) -> Result<Option<OtelState>> {
+    if !cfg.enabled {
+        tracing_subscriber::registry()
+            .with(stdout_filter())
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+        return Ok(None);
+    }
+
+    let resource = opentelemetry_sdk::Resource::builder()
+        .with_service_name(cfg.service_name.clone())
+        .build();
+
+    let span_exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(telemetry::otlp_signal_url(&cfg.otlp_endpoint, "traces"))
+        .build()
+        .context("building OTLP span exporter")?;
+    let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(span_exporter)
+        .with_resource(resource.clone())
+        // Follow the caller's sampling decision when it sent a traceparent.
+        .with_sampler(opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
+            opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(cfg.sample_ratio),
+        )))
+        .build();
+    let tracer = tracer_provider.tracer(env!("CARGO_PKG_NAME"));
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
+
+    let metric_exporter = opentelemetry_otlp::MetricExporter::builder()
+        .with_http()
+        .with_endpoint(telemetry::otlp_signal_url(&cfg.otlp_endpoint, "metrics"))
+        .build()
+        .context("building OTLP metric exporter")?;
+    let meter_provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter)
+        .with_resource(resource.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+
+    let log_exporter = opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_endpoint(telemetry::otlp_signal_url(&cfg.otlp_endpoint, "logs"))
+        .build()
+        .context("building OTLP log exporter")?;
+    let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+        .with_batch_exporter(log_exporter)
+        .with_resource(resource)
+        .build();
+
+    // Only the spans made for export (request, DB calls) become OTel spans;
+    // tower-http's own span records the full URI, query string included.
+    let trace_layer = tracing_opentelemetry::layer()
+        .with_tracer(tracer)
+        .with_filter(Targets::new().with_target(telemetry::SPAN_TARGET, tracing::Level::TRACE));
+    // Log records get the trace and span id of the span they were logged in:
+    // the trace layer makes that span's OTel context current while it is entered.
+    let log_filter = EXPORTER_CRATES.iter().fold(stdout_filter(), |f, c| {
+        f.add_directive(format!("{c}=off").parse().expect("static directive"))
+    });
+    let log_bridge =
+        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logger_provider)
+            .with_filter(log_filter);
+
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(stdout_filter()))
+        .with(trace_layer)
+        .with(log_bridge)
+        .init();
+    tracing::info!(
+        "telemetry: exporting traces, metrics and logs to {} as {}",
+        cfg.otlp_endpoint,
+        cfg.service_name
+    );
+
+    Ok(Some(OtelState {
+        tracer_provider,
+        meter_provider,
+        logger_provider,
+    }))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
 }
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────

@@ -27,6 +27,7 @@ impl VaultProvider {
             .client
             .get(&url)
             .header("X-Vault-Token", &self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -58,6 +59,7 @@ impl VaultProvider {
             .client
             .get(&url)
             .header("X-Vault-Token", &self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -84,6 +86,7 @@ impl VaultProvider {
             .post(&url)
             .header("X-Vault-Token", &self.creds.token)
             .json(&serde_json::json!({ "data": { "value": value } }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
         Ok(())
@@ -94,6 +97,7 @@ impl VaultProvider {
         self.client
             .delete(&url)
             .header("X-Vault-Token", &self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
         Ok(())

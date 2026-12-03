@@ -35,6 +35,7 @@ impl GcpProvider {
             .client
             .get(&url)
             .bearer_auth(&self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -71,6 +72,7 @@ impl GcpProvider {
             .client
             .get(&url)
             .bearer_auth(&self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -93,6 +95,7 @@ impl GcpProvider {
             .post(&create_url)
             .bearer_auth(&self.creds.token)
             .json(&serde_json::json!({ "replication": { "automatic": {} } }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await
             .ok(); // ignore error if already exists
@@ -104,6 +107,7 @@ impl GcpProvider {
             .post(&add_url)
             .bearer_auth(&self.creds.token)
             .json(&serde_json::json!({ "payload": { "data": encoded } }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
 
@@ -115,6 +119,7 @@ impl GcpProvider {
         self.client
             .delete(&url)
             .bearer_auth(&self.creds.token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
         Ok(())

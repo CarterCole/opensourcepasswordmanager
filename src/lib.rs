@@ -5,4 +5,5 @@ pub mod config;
 pub mod core;
 pub mod db;
 pub mod sync;
+pub mod telemetry;
 pub mod ui;

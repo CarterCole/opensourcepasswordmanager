@@ -163,7 +163,10 @@ pub async fn callback(
             return fail(code, secure);
         }
         Err(Resolve::Db(e)) => {
-            tracing::error!("oidc[{id}]: database error: {e}");
+            tracing::error!(
+                "oidc[{id}]: database error: {}",
+                crate::telemetry::error_chain(&e)
+            );
             return fail("failed", secure);
         }
     };
@@ -184,7 +187,7 @@ pub async fn callback(
     {
         Ok(t) => t,
         Err(e) => {
-            tracing::error!("oidc[{id}]: cannot issue session: {e}");
+            tracing::error!("oidc[{id}]: cannot issue session: {e:#}");
             return fail("failed", secure);
         }
     };

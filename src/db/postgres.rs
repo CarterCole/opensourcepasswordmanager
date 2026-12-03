@@ -97,6 +97,7 @@ async fn register_kek(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()
 
 #[async_trait]
 impl SecretBackend for PostgresBackend {
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "create_secret"))]
     async fn create_secret(&self, input: WriteSecret) -> Result<SecretValue> {
         let mut tx = self.pool.begin().await?;
         let tags = input.tags.unwrap_or_else(|| serde_json::json!({}));
@@ -176,6 +177,7 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "get_secret"))]
     async fn get_secret(
         &self,
         environment_id: Uuid,
@@ -247,6 +249,7 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "update_secret"))]
     async fn update_secret(&self, secret_id: Uuid, input: WriteSecret) -> Result<SecretValue> {
         let mut tx = self.pool.begin().await?;
 
@@ -332,6 +335,7 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "find_secret"))]
     async fn find_secret(
         &self,
         environment_id: Uuid,
@@ -351,6 +355,7 @@ impl SecretBackend for PostgresBackend {
         self.get_secret_meta(id).await
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "purge_secret"))]
     async fn purge_secret(&self, secret_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let dek_ids: Vec<Uuid> =
@@ -371,6 +376,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "list_secrets"))]
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> Result<Vec<SecretMeta>> {
         let rows = sqlx::query(
             "SELECT s.id, s.name, s.path, s.created_at, s.updated_at, s.deleted_at,
@@ -401,6 +407,7 @@ impl SecretBackend for PostgresBackend {
             .collect())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "get_secret_meta"))]
     async fn get_secret_meta(&self, secret_id: Uuid) -> Result<SecretMeta> {
         let r = sqlx::query(
             "SELECT s.id, s.name, s.path, s.created_at, s.updated_at, s.deleted_at,
@@ -427,6 +434,7 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "soft_delete_versions"))]
     async fn soft_delete_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         for v in versions {
             sqlx::query(
@@ -441,6 +449,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "undelete_versions"))]
     async fn undelete_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         for v in versions {
             sqlx::query(
@@ -455,6 +464,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "destroy_versions"))]
     async fn destroy_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         for v in versions {
             sqlx::query(
@@ -470,6 +480,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "delete_secret"))]
     async fn delete_secret(&self, secret_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE secrets SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL")
             .bind(secret_id)
@@ -478,6 +489,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "set_label"))]
     async fn set_label(&self, secret_id: Uuid, label: &str, version_num: i32) -> Result<()> {
         sqlx::query(
             "INSERT INTO secret_labels (secret_id, label, version_num) VALUES ($1, $2, $3)
@@ -491,6 +503,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "get_versions"))]
     async fn get_versions(&self, secret_id: Uuid) -> Result<Vec<SecretVersion>> {
         let rows = sqlx::query(
             "SELECT id, secret_id, version_num, dek_id, encrypted_value, nonce,
@@ -503,6 +516,7 @@ impl SecretBackend for PostgresBackend {
         Ok(rows.iter().map(Self::row_to_version).collect())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "write_audit"))]
     async fn write_audit(
         &self,
         org_id: Option<Uuid>,
@@ -537,6 +551,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "get_vault_mount"))]
     async fn get_vault_mount(
         &self,
         org_id: Uuid,
@@ -553,6 +568,7 @@ impl SecretBackend for PostgresBackend {
         .ok_or(DbError::NotFound)
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "list_vault_mounts"))]
     async fn list_vault_mounts(&self, org_id: Uuid, namespace: &str) -> Result<Vec<VaultMount>> {
         let rows = sqlx::query(
             "SELECT id, org_id, namespace, mount_path, environment_id, engine_type, config, created_at
@@ -563,6 +579,7 @@ impl SecretBackend for PostgresBackend {
         Ok(rows.iter().map(Self::row_to_mount).collect())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "upsert_vault_mount"))]
     async fn upsert_vault_mount(
         &self,
         org_id: Uuid,
@@ -584,6 +601,7 @@ impl SecretBackend for PostgresBackend {
         Ok(Self::row_to_mount(&row))
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "create_namespace"))]
     async fn create_namespace(&self, org_id: Uuid, path: &str) -> Result<Namespace> {
         if let Some((parent, _)) = path.rsplit_once('/') {
             self.get_namespace(org_id, parent).await?;
@@ -639,6 +657,7 @@ impl SecretBackend for PostgresBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "get_namespace"))]
     async fn get_namespace(&self, org_id: Uuid, path: &str) -> Result<Namespace> {
         sqlx::query(
             "SELECT id, org_id, path, created_at FROM namespaces WHERE org_id = $1 AND path = $2",
@@ -656,6 +675,7 @@ impl SecretBackend for PostgresBackend {
         .ok_or(DbError::NotFound)
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "list_namespaces"))]
     async fn list_namespaces(&self, org_id: Uuid) -> Result<Vec<Namespace>> {
         let rows = sqlx::query(
             "SELECT id, org_id, path, created_at FROM namespaces WHERE org_id = $1 ORDER BY path",
@@ -674,6 +694,7 @@ impl SecretBackend for PostgresBackend {
             .collect())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "delete_namespace"))]
     async fn delete_namespace(&self, org_id: Uuid, path: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let child_like = format!(
@@ -729,6 +750,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "update_secret_tags"))]
     async fn update_secret_tags(&self, secret_id: Uuid, tags: serde_json::Value) -> Result<()> {
         sqlx::query(
             "UPDATE secrets SET tags = $2, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
@@ -741,6 +763,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "update_secret_description"))]
     async fn update_secret_description(&self, secret_id: Uuid, description: String) -> Result<()> {
         sqlx::query(
             "UPDATE secrets SET description = $2, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
@@ -750,6 +773,7 @@ impl SecretBackend for PostgresBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "restore_secret"))]
     async fn restore_secret(
         &self,
         environment_id: Uuid,

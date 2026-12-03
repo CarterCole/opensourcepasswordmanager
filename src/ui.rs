@@ -27,18 +27,16 @@ pub async fn index() -> axum::response::Response {
 
 pub fn serve_ui() -> axum::Router {
     #[cfg(feature = "embed-ui")]
-    {
-        axum::Router::new().fallback(ui_handler)
-    }
+    let ui = axum::Router::new().fallback(ui_handler);
     #[cfg(not(feature = "embed-ui"))]
-    {
-        axum::Router::new().fallback(|| async {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Build with --features embed-ui to serve the UI",
-            )
-        })
-    }
+    let ui = axum::Router::new().fallback(|| async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Build with --features embed-ui to serve the UI",
+        )
+    });
+    // Every UI path is one route for telemetry (`/ui/*`), not one per file.
+    ui.layer(axum::middleware::from_fn(crate::telemetry::record_route))
 }
 
 #[cfg(feature = "embed-ui")]

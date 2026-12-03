@@ -14,6 +14,7 @@ use std::sync::Arc;
 use super::{auth, keys, oidc, passkey, totp, users};
 use crate::auth::{manager::AuthManager, session::SessionService};
 use crate::config::Config;
+use crate::telemetry::{self, AuthResult};
 
 #[derive(Clone)]
 pub struct NativeState {
@@ -67,12 +68,27 @@ pub fn native_router(state: NativeState) -> Router {
     // Public routes — no auth needed
     let public = Router::new()
         .route("/auth/providers", get(auth::list_providers))
-        .route("/auth/login", post(auth::login))
+        .route(
+            "/auth/login",
+            post(auth::login).layer(middleware::from_fn(|req, next| {
+                telemetry::count_auth_attempt("login", req, next)
+            })),
+        )
         .route("/auth/register", post(auth::register))
         .route("/auth/passkey/login/start", post(passkey::login_start))
-        .route("/auth/passkey/login/finish", post(passkey::login_finish))
+        .route(
+            "/auth/passkey/login/finish",
+            post(passkey::login_finish).layer(middleware::from_fn(|req, next| {
+                telemetry::count_auth_attempt("passkey", req, next)
+            })),
+        )
         .route("/auth/oidc/:id/start", get(oidc::start))
-        .route("/auth/oidc/:id/callback", get(oidc::callback));
+        .route(
+            "/auth/oidc/:id/callback",
+            get(oidc::callback).layer(middleware::from_fn(|req, next| {
+                telemetry::count_auth_attempt("oidc", req, next)
+            })),
+        );
 
     Router::new()
         .nest("/api/v1", public.merge(authed).merge(admin))
@@ -102,7 +118,22 @@ async fn require_admin(req: Request, next: Next) -> Response {
 ///   - A JWT session token — validated with JWT secret
 ///
 /// Injects `crate::auth::Claims` into request extensions for downstream handlers.
-async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next) -> Response {
+async fn require_auth(State(s): State<NativeState>, req: Request, next: Next) -> Response {
+    // Counted here, before the handler runs, so a handler's own 401 or 5xx is
+    // not mistaken for a failed authentication.
+    let (result, req) = match authenticate(&s, req).await {
+        Ok(req) => (AuthResult::Success, Ok(req)),
+        Err(resp) => (AuthResult::Failure, Err(resp)),
+    };
+    telemetry::record_auth_attempt("bearer", result);
+    match req {
+        Ok(req) => next.run(req).await,
+        Err(resp) => resp,
+    }
+}
+
+/// Check the request's credentials and attach its `Claims`, or say why not.
+async fn authenticate(s: &NativeState, mut req: Request) -> Result<Request, Response> {
     let token = req
         .headers()
         .get("Authorization")
@@ -118,11 +149,11 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
         });
 
     let Some(token) = token else {
-        return (
+        return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "missing credentials"})),
         )
-            .into_response();
+            .into_response());
     };
 
     // API key path
@@ -140,14 +171,14 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
                     ns: String::new(),
                 };
                 req.extensions_mut().insert(claims);
-                return next.run(req).await;
+                return Ok(req);
             }
             Err(_) => {
-                return (
+                return Err((
                     StatusCode::UNAUTHORIZED,
                     Json(json!({"error": "invalid API key"})),
                 )
-                    .into_response()
+                    .into_response())
             }
         }
     }
@@ -161,12 +192,12 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
                 && crate::auth::session::subject_is_live(&s.pool, &claims.sub).await =>
         {
             req.extensions_mut().insert(claims);
-            next.run(req).await
+            Ok(req)
         }
-        _ => (
+        _ => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "invalid token"})),
         )
-            .into_response(),
+            .into_response()),
     }
 }

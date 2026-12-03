@@ -294,6 +294,7 @@ pub async fn revoke_key(
 
 /// Resolve a raw `sk_live_...` bearer token against the DB.
 /// Returns the role name if valid.
+#[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "resolve_api_key"))]
 pub async fn resolve_api_key(pool: &sqlx::PgPool, raw_key: &str) -> anyhow::Result<ResolvedKey> {
     // Fetch candidates by prefix for efficient lookup
     // By characters, not bytes: slicing at byte 12 would panic on a token whose

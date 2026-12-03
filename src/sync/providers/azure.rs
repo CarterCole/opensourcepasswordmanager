@@ -38,6 +38,7 @@ impl AzureProvider {
             .client
             .post(&token_url)
             .form(&params)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -57,6 +58,7 @@ impl AzureProvider {
             .client
             .get(&url)
             .bearer_auth(&token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -97,6 +99,7 @@ impl AzureProvider {
             .client
             .get(&url)
             .bearer_auth(&token)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?
             .json()
@@ -116,6 +119,7 @@ impl AzureProvider {
             .put(&url)
             .bearer_auth(&token)
             .json(&serde_json::json!({ "value": value }))
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await?;
         Ok(())
@@ -124,7 +128,12 @@ impl AzureProvider {
     pub async fn delete_secret(&self, name: &str) -> anyhow::Result<()> {
         let token = self.get_token().await.unwrap_or_else(|_| "dev".to_string());
         let url = format!("{}/secrets/{}?api-version=7.4", self.vault_url(), name);
-        self.client.delete(&url).bearer_auth(&token).send().await?;
+        self.client
+            .delete(&url)
+            .bearer_auth(&token)
+            .headers(crate::telemetry::trace_headers())
+            .send()
+            .await?;
         Ok(())
     }
 }

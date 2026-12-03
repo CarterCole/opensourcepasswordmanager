@@ -73,6 +73,7 @@ fn parse_uuid(row: &sqlx::sqlite::SqliteRow, col: &str) -> Result<Uuid> {
 
 #[async_trait]
 impl SecretBackend for SqliteBackend {
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "create_secret"))]
     async fn create_secret(&self, input: WriteSecret) -> Result<SecretValue> {
         let kek_id = self.ensure_kek().await?;
         let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
@@ -152,6 +153,7 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "get_secret"))]
     async fn get_secret(
         &self,
         environment_id: Uuid,
@@ -248,6 +250,7 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "update_secret"))]
     async fn update_secret(&self, secret_id: Uuid, input: WriteSecret) -> Result<SecretValue> {
         let kek_id = self.ensure_kek().await?;
         let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
@@ -326,6 +329,7 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "find_secret"))]
     async fn find_secret(
         &self,
         environment_id: Uuid,
@@ -347,6 +351,7 @@ impl SecretBackend for SqliteBackend {
             .await
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "purge_secret"))]
     async fn purge_secret(&self, secret_id: Uuid) -> Result<()> {
         let id = secret_id.to_string();
         let mut tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
@@ -378,6 +383,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "list_secrets"))]
     async fn list_secrets(&self, environment_id: Uuid, path: &str) -> Result<Vec<SecretMeta>> {
         let rows = sqlx::query(
             "SELECT s.id, s.name, s.path, s.tags, s.created_at, s.updated_at, s.deleted_at,
@@ -414,6 +420,7 @@ impl SecretBackend for SqliteBackend {
             .collect()
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "get_secret_meta"))]
     async fn get_secret_meta(&self, id: Uuid) -> Result<SecretMeta> {
         let r = sqlx::query(
             "SELECT s.id, s.name, s.path, s.tags, s.created_at, s.updated_at, s.deleted_at,
@@ -445,6 +452,7 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "soft_delete_versions"))]
     async fn soft_delete_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         let n = now();
         for v in versions {
@@ -455,6 +463,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "undelete_versions"))]
     async fn undelete_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         for v in versions {
             sqlx::query(
@@ -464,6 +473,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "destroy_versions"))]
     async fn destroy_versions(&self, secret_id: Uuid, versions: &[i32]) -> Result<()> {
         let n = now();
         for v in versions {
@@ -481,6 +491,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "delete_secret"))]
     async fn delete_secret(&self, secret_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE secrets SET deleted_at = ? WHERE id = ?")
             .bind(now())
@@ -491,6 +502,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "set_label"))]
     async fn set_label(&self, secret_id: Uuid, label: &str, version_num: i32) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO secret_labels (secret_id, label, version_num) VALUES (?, ?, ?)",
@@ -504,6 +516,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "get_versions"))]
     async fn get_versions(&self, secret_id: Uuid) -> Result<Vec<SecretVersion>> {
         let rows = sqlx::query(
             "SELECT sv.id as v_id, sv.secret_id, sv.version_num, sv.dek_id,
@@ -539,6 +552,7 @@ impl SecretBackend for SqliteBackend {
             .collect()
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "write_audit"))]
     async fn write_audit(
         &self,
         org_id: Option<Uuid>,
@@ -568,6 +582,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "get_vault_mount"))]
     async fn get_vault_mount(
         &self,
         org_id: Uuid,
@@ -584,6 +599,7 @@ impl SecretBackend for SqliteBackend {
         mount_from_row(&r, org_id)
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "list_vault_mounts"))]
     async fn list_vault_mounts(&self, org_id: Uuid, namespace: &str) -> Result<Vec<VaultMount>> {
         let rows = sqlx::query(
             "SELECT id, org_id, namespace, mount_path, environment_id, engine_type, config, created_at
@@ -594,6 +610,7 @@ impl SecretBackend for SqliteBackend {
         rows.iter().map(|r| mount_from_row(r, org_id)).collect()
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "create_namespace"))]
     async fn create_namespace(&self, org_id: Uuid, path: &str) -> Result<Namespace> {
         if let Some((parent, _)) = path.rsplit_once('/') {
             self.get_namespace(org_id, parent).await?;
@@ -644,6 +661,7 @@ impl SecretBackend for SqliteBackend {
         self.get_namespace(org_id, path).await
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "get_namespace"))]
     async fn get_namespace(&self, org_id: Uuid, path: &str) -> Result<Namespace> {
         let r = sqlx::query(
             "SELECT id, path, created_at FROM namespaces WHERE org_id = ? AND path = ?",
@@ -657,6 +675,7 @@ impl SecretBackend for SqliteBackend {
         ns_from_row(&r, org_id)
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "list_namespaces"))]
     async fn list_namespaces(&self, org_id: Uuid) -> Result<Vec<Namespace>> {
         let rows = sqlx::query(
             "SELECT id, path, created_at FROM namespaces WHERE org_id = ? ORDER BY path",
@@ -668,6 +687,7 @@ impl SecretBackend for SqliteBackend {
         rows.iter().map(|r| ns_from_row(r, org_id)).collect()
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "delete_namespace"))]
     async fn delete_namespace(&self, org_id: Uuid, path: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(DbError::Sqlx)?;
         let child_like = format!(
@@ -729,6 +749,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "update_secret_tags"))]
     async fn update_secret_tags(&self, secret_id: Uuid, tags: serde_json::Value) -> Result<()> {
         sqlx::query(
             "UPDATE secrets SET tags = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
@@ -742,6 +763,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "update_secret_description"))]
     async fn update_secret_description(&self, secret_id: Uuid, description: String) -> Result<()> {
         sqlx::query(
             "UPDATE secrets SET description = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
@@ -753,6 +775,7 @@ impl SecretBackend for SqliteBackend {
         Ok(())
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "restore_secret"))]
     async fn restore_secret(
         &self,
         environment_id: Uuid,
@@ -809,6 +832,7 @@ impl SecretBackend for SqliteBackend {
         })
     }
 
+    #[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "sqlite", db.operation = "upsert_vault_mount"))]
     async fn upsert_vault_mount(
         &self,
         org_id: Uuid,

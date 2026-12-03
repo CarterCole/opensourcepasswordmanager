@@ -69,6 +69,16 @@ clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# OpenTelemetry export (traces, metrics, logs over OTLP/HTTP). Off unless
+# SECRETD_TELEMETRY_ENABLED=true; see docs/telemetry.md.
+opentelemetry = "0.32"
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics", "logs"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = [
+    "http-proto", "reqwest-blocking-client", "trace", "metrics", "logs",
+] }
+opentelemetry-appender-tracing = "0.32"
+tracing-opentelemetry = "0.33"
+
 # Error handling
 thiserror = "1"
 anyhow = "1"

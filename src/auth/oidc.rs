@@ -154,6 +154,7 @@ impl OidcProvider {
         let d: Discovery = self
             .http
             .get(&url)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await
             .context("fetching OIDC discovery document")?
@@ -219,7 +220,12 @@ impl OidcProvider {
             req = req.basic_auth(form_encode(&self.cfg.client_id), Some(form_encode(secret)));
             form.retain(|(k, _)| *k != "client_id");
         }
-        let resp = req.form(&form).send().await.context("token request")?;
+        let resp = req
+            .form(&form)
+            .headers(crate::telemetry::trace_headers())
+            .send()
+            .await
+            .context("token request")?;
         if !resp.status().is_success() {
             bail!("token endpoint answered {}", resp.status());
         }
@@ -235,6 +241,7 @@ impl OidcProvider {
         let jwks: serde_json::Value = self
             .http
             .get(&d.jwks_uri)
+            .headers(crate::telemetry::trace_headers())
             .send()
             .await
             .context("fetching JWKS")?

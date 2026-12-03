@@ -47,6 +47,9 @@ pub fn vault_router(state: VaultState) -> Router {
         .route("/:mount/metadata/*path", post(handlers::kv_read_metadata))
         // KV v2 metadata delete (delete all)
         .route("/:mount/metadata/*path", delete(handlers::kv_delete_all))
+        // This router is reached as a fallback, so the request span outside it
+        // cannot see which route matched; tell it (the pattern, not the path).
+        .route_layer(middleware::from_fn(crate::telemetry::record_route))
         .with_state(state.clone());
 
     // Namespace resolution rewrites the URI, so it must wrap the whole router

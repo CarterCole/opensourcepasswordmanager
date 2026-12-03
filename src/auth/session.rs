@@ -94,6 +94,7 @@ impl SessionService {
 /// When it names one of those, that one must still be active (for a key: neither
 /// revoked nor expired). A `sub` that names neither (a token made with the dev root
 /// token) has nothing to revoke and passes. Anything we cannot check fails closed.
+#[tracing::instrument(target = "secretd_otel", skip_all, fields(db.system = "postgresql", db.operation = "subject_is_live"))]
 pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
     use sqlx::Row;
     let Ok(id) = Uuid::parse_str(sub) else {
@@ -114,7 +115,10 @@ pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
             user_active != Some(false) && key_live != Some(false)
         }
         Err(e) => {
-            tracing::error!("cannot check whether token subject {id} is still active: {e}");
+            tracing::error!(
+                "cannot check whether token subject {id} is still active: {}",
+                crate::telemetry::error_chain(&e)
+            );
             false
         }
     }

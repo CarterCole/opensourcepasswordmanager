@@ -54,7 +54,7 @@ pub async fn login(
             // One answer for every failure (unknown account, wrong password, no
             // password set, database trouble): the reason goes to the log, not to
             // whoever is guessing.
-            tracing::warn!("login failed for provider {:?}: {e}", body.provider);
+            tracing::warn!("login failed for provider {:?}: {e:#}", body.provider);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "invalid credentials"})),
@@ -420,7 +420,10 @@ pub async fn register(
         )
             .into_response(),
         Err(e) => {
-            tracing::error!("first-user registration failed: {e}");
+            tracing::error!(
+                "first-user registration failed: {}",
+                crate::telemetry::error_chain(&e)
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "registration failed"})),

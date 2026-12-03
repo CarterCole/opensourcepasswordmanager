@@ -55,3 +55,15 @@ key_prefix = "secretd:"
 kek_id = "<uuidgen>"
 # 32-byte key, base64-encoded — generate with: openssl rand -base64 32
 kek = "<openssl rand -base64 32>"
+
+# [telemetry]
+# OpenTelemetry export of traces, metrics and logs over OTLP/HTTP; off by default.
+# Set from the environment like everything else (see docs/telemetry.md):
+#   SECRETD_TELEMETRY_ENABLED=true
+#   SECRETD_TELEMETRY_OTLP_ENDPOINT=http://localhost:4318   # or OTEL_EXPORTER_OTLP_ENDPOINT
+#   SECRETD_TELEMETRY_SERVICE_NAME=secretd                  # or OTEL_SERVICE_NAME
+#   SECRETD_TELEMETRY_SAMPLE_RATIO=1.0                      # traces only, 0.0-1.0
+# enabled = false
+# otlp_endpoint = "http://localhost:4318"
+# service_name = "opensourcepasswordmanager"
+# sample_ratio = 1.0

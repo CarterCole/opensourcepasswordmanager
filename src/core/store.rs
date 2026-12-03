@@ -31,6 +31,22 @@ impl SecretStore {
         value_type: &str,
         actor_id: Option<Uuid>,
     ) -> anyhow::Result<SecretValue> {
+        let result = self
+            .write(environment_id, path, name, plaintext, value_type, actor_id)
+            .await;
+        crate::telemetry::record_secret_op("write", &result);
+        result
+    }
+
+    async fn write(
+        &self,
+        environment_id: Uuid,
+        path: &str,
+        name: &str,
+        plaintext: &[u8],
+        value_type: &str,
+        actor_id: Option<Uuid>,
+    ) -> anyhow::Result<SecretValue> {
         // Check if secret already exists — if so, update
         match self.backend.find_secret(environment_id, path, name).await {
             Ok(existing) => {
@@ -79,10 +95,13 @@ impl SecretStore {
         name: &str,
         version: Option<i32>,
     ) -> anyhow::Result<SecretValue> {
-        Ok(self
+        let result = self
             .backend
             .get_secret(environment_id, path, name, version)
-            .await?)
+            .await
+            .map_err(anyhow::Error::from);
+        crate::telemetry::record_secret_op("read", &result);
+        result
     }
 
     pub async fn find(

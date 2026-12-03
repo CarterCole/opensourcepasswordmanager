@@ -80,7 +80,10 @@ impl VaultState {
             )
             .await
         {
-            tracing::error!("audit log: could not record {action} on {resource_name}: {e}");
+            tracing::error!(
+                "audit log: could not record {action} on {resource_name}: {}",
+                crate::telemetry::error_chain(&e)
+            );
         }
     }
 }
@@ -120,6 +123,19 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Validate a raw token and, if accepted, return the claims it grants.
 /// Shared by the auth middleware and the cookie-login endpoint.
 pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<VaultClaims> {
+    let claims = check_token(state, token).await;
+    crate::telemetry::record_auth_attempt(
+        "bearer",
+        if claims.is_some() {
+            crate::telemetry::AuthResult::Success
+        } else {
+            crate::telemetry::AuthResult::Failure
+        },
+    );
+    claims
+}
+
+async fn check_token(state: &VaultState, token: &str) -> Option<VaultClaims> {
     if token.is_empty() {
         return None;
     }

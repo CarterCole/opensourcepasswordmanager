@@ -355,7 +355,7 @@ async fn create_secret(state: AppState, who: Principal, body: Value) -> Response
 
     let resource = resource(&path, &sname);
     use crate::db::WriteSecret;
-    match state
+    let created = state
         .db
         .create_secret(WriteSecret {
             environment_id: state.default_env_id,
@@ -367,8 +367,9 @@ async fn create_secret(state: AppState, who: Principal, body: Value) -> Response
             tags: tags_from_aws_array(&body),
             actor_id: None,
         })
-        .await
-    {
+        .await;
+    crate::telemetry::record_secret_db_op("write", &created);
+    match created {
         Ok(sv) => {
             state
                 .audit(

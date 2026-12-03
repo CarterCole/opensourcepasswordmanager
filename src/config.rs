@@ -184,6 +184,89 @@ fn kith_from_env(rp_origin: Option<&str>) -> Result<Option<OidcConfig>> {
     }))
 }
 
+/// OpenTelemetry export of traces, metrics and logs over OTLP/HTTP. Off by
+/// default; when off no exporter is built and logging is exactly as without it.
+/// Read separately from [`Config`] because logging is set up before the rest of
+/// the configuration is loaded (and validated, with errors that must be logged).
+///
+/// | Field | Env var (first set wins) | Default |
+/// |---|---|---|
+/// | `enabled` | `SECRETD_TELEMETRY_ENABLED`; `OTEL_SDK_DISABLED=true` forces off | `false` |
+/// | `otlp_endpoint` | `SECRETD_TELEMETRY_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` |
+/// | `service_name` | `SECRETD_TELEMETRY_SERVICE_NAME`, `OTEL_SERVICE_NAME` | the crate name |
+/// | `sample_ratio` | `SECRETD_TELEMETRY_SAMPLE_RATIO` | `1.0` |
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    /// OTLP/HTTP base endpoint; `/v1/traces`, `/v1/metrics`, `/v1/logs` are appended.
+    pub otlp_endpoint: String,
+    /// `service.name` resource attribute.
+    pub service_name: String,
+    /// Fraction of traces sampled, 0.0-1.0. Metrics and logs are not sampled.
+    pub sample_ratio: f64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: "http://localhost:4318".into(),
+            service_name: env!("CARGO_PKG_NAME").into(),
+            sample_ratio: 1.0,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// Strict like the rest of the configuration: a malformed value stops
+    /// startup instead of silently leaving telemetry off or misconfigured.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let var = |k: &str| {
+            var(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let flag = |k: &str| -> Result<Option<bool>> {
+            match var(k).map(|v| v.to_ascii_lowercase()).as_deref() {
+                None => Ok(None),
+                Some("true" | "1") => Ok(Some(true)),
+                Some("false" | "0") => Ok(Some(false)),
+                Some(v) => bail!("{k}: {v:?} is not true or false"),
+            }
+        };
+        let d = Self::default();
+        let sdk_disabled = flag("OTEL_SDK_DISABLED")?.unwrap_or(false);
+        let enabled = flag("SECRETD_TELEMETRY_ENABLED")?.unwrap_or(false) && !sdk_disabled;
+        let sample_ratio = match var("SECRETD_TELEMETRY_SAMPLE_RATIO") {
+            None => d.sample_ratio,
+            Some(v) => {
+                let r: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|r| (0.0..=1.0).contains(r))
+                    .with_context(|| {
+                        format!("SECRETD_TELEMETRY_SAMPLE_RATIO: {v:?} is not between 0.0 and 1.0")
+                    })?;
+                r
+            }
+        };
+        Ok(Self {
+            enabled,
+            otlp_endpoint: var("SECRETD_TELEMETRY_OTLP_ENDPOINT")
+                .or_else(|| var("OTEL_EXPORTER_OTLP_ENDPOINT"))
+                .unwrap_or(d.otlp_endpoint),
+            service_name: var("SECRETD_TELEMETRY_SERVICE_NAME")
+                .or_else(|| var("OTEL_SERVICE_NAME"))
+                .unwrap_or(d.service_name),
+            sample_ratio,
+        })
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         // JWT signing secret — required, no default. A weak or guessable secret
@@ -259,7 +342,59 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_cors_origins, parse_role_map};
+    use super::{parse_cors_origins, parse_role_map, TelemetryConfig};
+
+    fn telemetry(vars: &[(&str, &str)]) -> anyhow::Result<TelemetryConfig> {
+        TelemetryConfig::from_vars(|k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn telemetry_is_off_by_default_and_reads_standard_vars() {
+        let d = telemetry(&[]).unwrap();
+        assert_eq!(d, TelemetryConfig::default());
+        assert!(!d.enabled);
+        assert_eq!(d.service_name, "opensourcepasswordmanager");
+
+        let t = telemetry(&[
+            ("SECRETD_TELEMETRY_ENABLED", "true"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+            ("OTEL_SERVICE_NAME", "secretd-prod"),
+            ("SECRETD_TELEMETRY_SAMPLE_RATIO", "0.25"),
+        ])
+        .unwrap();
+        assert!(t.enabled);
+        assert_eq!(t.otlp_endpoint, "http://collector:4318");
+        assert_eq!(t.service_name, "secretd-prod");
+        assert_eq!(t.sample_ratio, 0.25);
+
+        // The secretd-specific names win over the standard ones.
+        let t = telemetry(&[
+            ("SECRETD_TELEMETRY_OTLP_ENDPOINT", "http://a:4318"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://b:4318"),
+        ])
+        .unwrap();
+        assert_eq!(t.otlp_endpoint, "http://a:4318");
+
+        // OTEL_SDK_DISABLED turns it off whatever else says.
+        let t = telemetry(&[
+            ("SECRETD_TELEMETRY_ENABLED", "1"),
+            ("OTEL_SDK_DISABLED", "true"),
+        ])
+        .unwrap();
+        assert!(!t.enabled);
+
+        for bad in [
+            ("SECRETD_TELEMETRY_ENABLED", "yes"),
+            ("SECRETD_TELEMETRY_SAMPLE_RATIO", "1.5"),
+            ("SECRETD_TELEMETRY_SAMPLE_RATIO", "half"),
+        ] {
+            assert!(telemetry(&[bad]).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn cors_origins_are_exact_origins() {
