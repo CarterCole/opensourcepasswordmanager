@@ -1,5 +1,6 @@
 pub mod apikey;
 pub mod email;
+pub mod kith;
 pub mod manager;
 pub mod oidc;
 pub mod passkey;

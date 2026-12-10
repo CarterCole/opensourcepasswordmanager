@@ -33,6 +33,11 @@ jwt_secret = "<openssl rand -base64 48>"
 #   SECRETD_KITH_CLIENT_SECRET, SECRETD_KITH_ACR_VALUES, SECRETD_KITH_SCOPES,
 #   SECRETD_KITH_AUTO_PROVISION=true
 #
+# Crypto wallets that Kith agents can sign with (see the README): the audience the
+# agents' access tokens are minted for, and the hub (defaults to SECRETD_KITH_ISSUER).
+#   SECRETD_KITH_AGENT_AUDIENCE=api://secretd
+#   SECRETD_KITH_AGENT_ISSUER=https://id.example.com
+#
 # Browser access from other origins is off by default. To allow specific sites:
 #   SECRETD_CORS_ORIGINS=https://admin.example.com,https://tools.example.com
 

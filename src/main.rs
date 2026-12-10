@@ -169,6 +169,19 @@ async fn main() -> Result<()> {
         if passkey.enabled() {
             tracing::info!("WebAuthn/passkeys enabled");
         }
+        // Kith agents using delegated wallets. Bad config aborts startup.
+        let agents = match &cfg.auth.kith_agent {
+            Some(a) => {
+                let v = auth::kith::KithAgentVerifier::new(&a.issuer, &a.audience)?;
+                tracing::info!(
+                    "Kith agent wallet access enabled: issuer {} audience {}",
+                    v.issuer(),
+                    v.audience()
+                );
+                Some(Arc::new(v))
+            }
+            None => None,
+        };
         let native_state = api::native::router::NativeState {
             pool: pool.clone(),
             sessions: sessions.clone(),
@@ -178,6 +191,12 @@ async fn main() -> Result<()> {
             passkey,
             oidc,
         };
+        app = app.merge(api::native::wallets::wallet_router(
+            api::native::wallets::WalletState {
+                native: native_state.clone(),
+                agents,
+            },
+        ));
         app = app.merge(api::native::native_router(native_state));
         tracing::info!("native API mounted at /api/v1/");
     } else if cfg.dev_root_token.is_some() {
