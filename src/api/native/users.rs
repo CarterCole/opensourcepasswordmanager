@@ -28,7 +28,7 @@ fn internal(e: impl ToString) -> axum::response::Response {
 
 /// True if the caller is an owner. Only an owner may hand out, take away or switch
 /// off the owner role: otherwise an `admin` could simply promote themselves.
-pub(super) fn is_owner(claims: &Claims) -> bool {
+pub(crate) fn is_owner(claims: &Claims) -> bool {
     claims.roles.iter().any(|r| r == "owner")
 }
 

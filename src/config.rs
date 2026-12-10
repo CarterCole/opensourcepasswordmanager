@@ -80,6 +80,35 @@ pub struct AuthConfig {
     /// (e.g. "https://secretd.example.com"). Required for passkeys.
     #[serde(default)]
     pub rp_origin: Option<String>,
+
+    /// Kith agents signing with delegated wallets: the hub whose access tokens are
+    /// accepted (`SECRETD_KITH_AGENT_ISSUER`, else `SECRETD_KITH_ISSUER`) and the
+    /// audience they must be minted for (`SECRETD_KITH_AGENT_AUDIENCE`). Off unless
+    /// both are set.
+    #[serde(default)]
+    pub kith_agent: Option<KithAgentConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct KithAgentConfig {
+    pub issuer: String,
+    pub audience: String,
+}
+
+/// Agent access to wallets, from the environment. `None` unless
+/// `SECRETD_KITH_AGENT_AUDIENCE` is set; then an issuer is required.
+fn kith_agent_from_env() -> Result<Option<KithAgentConfig>> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let Some(audience) = var("SECRETD_KITH_AGENT_AUDIENCE") else {
+        return Ok(None);
+    };
+    let issuer = var("SECRETD_KITH_AGENT_ISSUER")
+        .or_else(|| var("SECRETD_KITH_ISSUER"))
+        .context(
+            "SECRETD_KITH_AGENT_AUDIENCE is set: also set SECRETD_KITH_AGENT_ISSUER \
+             (or SECRETD_KITH_ISSUER) to the Kith hub that signs agents' tokens",
+        )?;
+    Ok(Some(KithAgentConfig { issuer, audience }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -251,6 +280,7 @@ impl Config {
                 oidc,
                 rp_id: non_empty("SECRETD_RP_ID"),
                 rp_origin,
+                kith_agent: kith_agent_from_env()?,
             },
             cors_origins,
         })

@@ -81,7 +81,7 @@ pub fn native_router(state: NativeState) -> Router {
 
 /// Middleware (runs after `require_auth`): require an admin-tier role.
 /// Denies with 403 if the authenticated principal is not an org admin/owner.
-async fn require_admin(req: Request, next: Next) -> Response {
+pub(crate) async fn require_admin(req: Request, next: Next) -> Response {
     let is_admin = req
         .extensions()
         .get::<crate::auth::Claims>()
@@ -102,7 +102,11 @@ async fn require_admin(req: Request, next: Next) -> Response {
 ///   - A JWT session token — validated with JWT secret
 ///
 /// Injects `crate::auth::Claims` into request extensions for downstream handlers.
-async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next) -> Response {
+pub(crate) async fn require_auth(
+    State(s): State<NativeState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let token = req
         .headers()
         .get("Authorization")

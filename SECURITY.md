@@ -67,6 +67,18 @@ These are documented so operators can make informed decisions:
   session cannot be revoked by itself, and removing someone at the OpenID Connect
   provider is only noticed at their next sign-in: deactivate the user here to cut
   them off sooner. A token created with the dev root token cannot be revoked.
+- **Wallet keys are as safe as the KEK and the server.** A delegate never gets a key,
+  but secretd holds it, sealed under the KEK, and opens it in memory to sign. Anyone
+  with the KEK and the database, or control of the running server, can sign with every
+  wallet. An owner can export a key (recorded as `wallet.export`). Keep amounts in
+  delegated wallets to what you would accept losing to a compromised server.
+- **Wallet grants limit native value, not token amounts.** A contract call can move
+  ERC-20 tokens or grant an allowance without spending `value`, so the wei caps do not
+  limit it. Contract calls are off by default; when you allow them, restrict `to`.
+- **A Kith agent token is a bearer token for up to its lifetime** (15 minutes at a Kith
+  hub). Revoking a grant takes effect at once; revoking the agent's device at the hub
+  stops new tokens, not one already issued. secretd does not follow the hub's
+  revocation feed.
 - **AWS SigV4 signatures are not verified.** The access key id must itself be an API
   key (or the dev token) and works as a bearer credential; use TLS.
 

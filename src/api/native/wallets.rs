@@ -1,0 +1,1021 @@
+//! /api/v1/wallets — crypto wallets, and grants that let Kith agents sign with them.
+//!
+//! Two kinds of caller:
+//! - **Administrators** (`owner`/`admin`, the usual secretd credentials) create and
+//!   archive wallets, and grant or revoke a Kith identity's use of one. Only an
+//!   owner can export a wallet's private key.
+//! - **Agents** call `/api/v1/agent/wallets/…` with a Kith access token for this
+//!   server's audience (`SECRETD_KITH_AGENT_AUDIENCE`). They can list the wallets
+//!   granted to them and ask for a transaction or message to be signed. They never
+//!   receive the key: secretd checks the grant's limits, signs, and returns only
+//!   the signature or signed transaction. Broadcasting it is up to the agent.
+
+// Handlers return a ready `Response` as the error of their small helpers.
+#![allow(clippy::result_large_err)]
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::sync::Arc;
+use uuid::Uuid;
+
+use super::audit::{self, Actor, Target};
+use super::router::{require_admin, require_auth, NativeState};
+use crate::auth::kith::{AgentPrincipal, KithAgentVerifier};
+use crate::auth::Claims;
+use crate::wallet::{
+    self,
+    evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx, EvmKey},
+    policy::{parse_amount, Delegate, Limits},
+    CHAIN_EVM,
+};
+
+/// Largest `data` a delegate may have signed (a contract call's calldata).
+const MAX_DATA_BYTES: usize = 128 * 1024;
+/// Largest message a delegate may have signed.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// How many live grants one wallet may have.
+const MAX_GRANTS_PER_WALLET: i64 = 100;
+
+#[derive(Clone)]
+pub struct WalletState {
+    pub native: NativeState,
+    /// Verifies agents' Kith access tokens. `None`: agent access is not configured,
+    /// so no grant can be made or used.
+    pub agents: Option<Arc<KithAgentVerifier>>,
+}
+
+pub fn wallet_router(state: WalletState) -> Router {
+    let admin = Router::new()
+        .route("/api/v1/wallets", get(list_wallets).post(create_wallet))
+        .route(
+            "/api/v1/wallets/:id",
+            get(get_wallet).delete(archive_wallet),
+        )
+        .route("/api/v1/wallets/:id/export", post(export_key))
+        .route(
+            "/api/v1/wallets/:id/grants",
+            get(list_grants).post(create_grant),
+        )
+        .route("/api/v1/wallets/:id/grants/:grant_id", delete(revoke_grant))
+        .route("/api/v1/wallets/:id/signatures", get(list_signatures))
+        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn_with_state(
+            state.native.clone(),
+            require_auth,
+        ));
+
+    let agent = Router::new()
+        .route("/api/v1/agent/wallets", get(agent_list_wallets))
+        .route(
+            "/api/v1/agent/wallets/:id/transactions",
+            post(agent_sign_transaction),
+        )
+        .route(
+            "/api/v1/agent/wallets/:id/messages",
+            post(agent_sign_message),
+        );
+
+    admin.merge(agent).with_state(state)
+}
+
+fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn db_err(e: impl std::fmt::Display) -> Response {
+    tracing::error!("wallets: database error: {e}");
+    err(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+}
+
+fn org_of(claims: &Claims) -> Result<Uuid, Response> {
+    Uuid::parse_str(&claims.org).map_err(|_| err(StatusCode::FORBIDDEN, "no organization"))
+}
+
+fn wallet_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": r.get::<Uuid, _>("id"),
+        "name": r.get::<String, _>("name"),
+        "chain": r.get::<String, _>("chain"),
+        "address": r.get::<String, _>("address"),
+        "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+        "archived_at": r.get::<Option<DateTime<Utc>>, _>("archived_at"),
+    })
+}
+
+const WALLET_COLS: &str = "id, name, chain, address, created_at, archived_at";
+
+// ── Administration ───────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateWallet {
+    pub name: String,
+    /// `evm` (the default).
+    #[serde(default)]
+    pub chain: Option<String>,
+    /// Import this key (64 hex digits). A new key is generated when absent.
+    #[serde(default)]
+    pub private_key: Option<String>,
+}
+
+async fn create_wallet(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Json(body): Json<CreateWallet>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return err(StatusCode::BAD_REQUEST, "name must be 1 to 128 characters");
+    }
+    if body.chain.as_deref().is_some_and(|c| c != CHAIN_EVM) {
+        return err(StatusCode::BAD_REQUEST, "chain must be \"evm\"");
+    }
+    let imported = body.private_key.is_some();
+    let key = match body.private_key.as_deref() {
+        Some(k) => match EvmKey::from_hex(k) {
+            Ok(k) => k,
+            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => EvmKey::generate(),
+    };
+    let address = key.address().to_string();
+    let sealed = match wallet::seal_key(&s.native.crypto, &key) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    drop(key);
+
+    let row = sqlx::query(&format!(
+        "INSERT INTO wallets (org_id, name, chain, address, key_sealed, kek_id, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING {WALLET_COLS}"
+    ))
+    .bind(org)
+    .bind(name)
+    .bind(CHAIN_EVM)
+    .bind(&address)
+    .bind(&sealed)
+    .bind(s.native.crypto.kek_id())
+    .bind(Uuid::parse_str(&claims.sub).ok())
+    .fetch_one(&s.native.pool)
+    .await;
+    match row {
+        Ok(r) => {
+            let id: Uuid = r.get("id");
+            audit::record(
+                &s.native.pool,
+                Some(org),
+                Actor::of(&claims),
+                "wallet.create",
+                Target {
+                    kind: "wallet",
+                    id: Some(id),
+                    name: Some(name),
+                },
+                json!({ "chain": CHAIN_EVM, "address": address, "imported": imported }),
+            )
+            .await;
+            (StatusCode::CREATED, Json(wallet_json(&r))).into_response()
+        }
+        Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
+            err(StatusCode::CONFLICT, "a wallet with that name exists")
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+async fn list_wallets(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match sqlx::query(&format!(
+        "SELECT {WALLET_COLS} FROM wallets WHERE org_id = $1 ORDER BY created_at"
+    ))
+    .bind(org)
+    .fetch_all(&s.native.pool)
+    .await
+    {
+        Ok(rows) => Json(json!({ "wallets": rows.iter().map(wallet_json).collect::<Vec<_>>() }))
+            .into_response(),
+        Err(e) => db_err(e),
+    }
+}
+
+/// The wallet, if it is in the caller's organization.
+async fn find_wallet(
+    s: &WalletState,
+    org: Uuid,
+    id: Uuid,
+) -> Result<sqlx::postgres::PgRow, Response> {
+    sqlx::query(&format!(
+        "SELECT {WALLET_COLS}, key_sealed FROM wallets WHERE id = $1 AND org_id = $2"
+    ))
+    .bind(id)
+    .bind(org)
+    .fetch_optional(&s.native.pool)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| err(StatusCode::NOT_FOUND, "wallet not found"))
+}
+
+async fn get_wallet(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    match find_wallet(&s, org, id).await {
+        Ok(r) => Json(wallet_json(&r)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// Archive: no more signing, every grant revoked. The key is kept, so an owner can
+/// still export it and move what the wallet holds.
+async fn archive_wallet(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let mut tx = match s.native.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return db_err(e),
+    };
+    let archived = sqlx::query(
+        "UPDATE wallets SET archived_at = NOW()
+         WHERE id = $1 AND org_id = $2 AND archived_at IS NULL RETURNING name",
+    )
+    .bind(id)
+    .bind(org)
+    .fetch_optional(&mut *tx)
+    .await;
+    let name: String = match archived {
+        Ok(Some(r)) => r.get("name"),
+        Ok(None) => {
+            return err(
+                StatusCode::NOT_FOUND,
+                "wallet not found or already archived",
+            )
+        }
+        Err(e) => return db_err(e),
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE wallet_grants SET revoked_at = NOW() WHERE wallet_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    {
+        return db_err(e);
+    }
+    if let Err(e) = tx.commit().await {
+        return db_err(e);
+    }
+    audit::record(
+        &s.native.pool,
+        Some(org),
+        Actor::of(&claims),
+        "wallet.archive",
+        Target {
+            kind: "wallet",
+            id: Some(id),
+            name: Some(&name),
+        },
+        json!({}),
+    )
+    .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportRequest {
+    /// The wallet's address, typed back as confirmation.
+    pub confirm_address: String,
+}
+
+/// The private key, for an owner only. This is the one way key material leaves
+/// secretd; it is recorded.
+async fn export_key(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ExportRequest>,
+) -> Response {
+    if !super::users::is_owner(&claims) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "only an owner can export a wallet's key",
+        );
+    }
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let row = match find_wallet(&s, org, id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let address: String = row.get("address");
+    let same = Address::parse(&body.confirm_address)
+        .ok()
+        .zip(Address::parse(&address).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "confirm_address must be this wallet's address",
+        );
+    }
+    let key = match wallet::open_key(
+        &s.native.crypto,
+        &row.get::<Vec<u8>, _>("key_sealed"),
+        &address,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("wallet {id}: {e}");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot open this wallet's key",
+            );
+        }
+    };
+    let name: String = row.get("name");
+    audit::record(
+        &s.native.pool,
+        Some(org),
+        Actor::of(&claims),
+        "wallet.export",
+        Target {
+            kind: "wallet",
+            id: Some(id),
+            name: Some(&name),
+        },
+        json!({ "address": address }),
+    )
+    .await;
+    let hex = zeroize::Zeroizing::new(format!("0x{}", hex_encode(&key.secret_bytes())));
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "address": address, "private_key": hex.as_str() })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGrant {
+    pub delegate: Delegate,
+    pub limits: Limits,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn grant_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": r.get::<Uuid, _>("id"),
+        "wallet_id": r.get::<Uuid, _>("wallet_id"),
+        "issuer": r.get::<String, _>("issuer"),
+        "delegate": r.get::<Value, _>("delegate"),
+        "limits": r.get::<Value, _>("limits"),
+        "note": r.get::<Option<String>, _>("note"),
+        "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+        "expires_at": r.get::<Option<DateTime<Utc>>, _>("expires_at"),
+        "revoked_at": r.get::<Option<DateTime<Utc>>, _>("revoked_at"),
+    })
+}
+
+const GRANT_COLS: &str =
+    "id, wallet_id, issuer, delegate, limits, note, created_at, expires_at, revoked_at";
+
+async fn create_grant(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CreateGrant>,
+) -> Response {
+    let Some(agents) = &s.agents else {
+        return err(
+            StatusCode::CONFLICT,
+            "agent access is not configured: set SECRETD_KITH_AGENT_AUDIENCE (and the Kith issuer)",
+        );
+    };
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Err(e) = body
+        .delegate
+        .validate()
+        .and_then(|_| body.limits.validate())
+    {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    if body.expires_at.is_some_and(|e| e <= Utc::now()) {
+        return err(StatusCode::BAD_REQUEST, "expires_at is in the past");
+    }
+    if body.note.as_deref().is_some_and(|n| n.len() > 1024) {
+        return err(StatusCode::BAD_REQUEST, "note is too long");
+    }
+    let row = match find_wallet(&s, org, id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if row.get::<Option<DateTime<Utc>>, _>("archived_at").is_some() {
+        return err(StatusCode::CONFLICT, "wallet is archived");
+    }
+    let live: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wallet_grants WHERE wallet_id = $1 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > NOW())",
+    )
+    .bind(id)
+    .fetch_one(&s.native.pool)
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => return db_err(e),
+    };
+    if live >= MAX_GRANTS_PER_WALLET {
+        return err(StatusCode::CONFLICT, "this wallet has too many grants");
+    }
+
+    let delegate = serde_json::to_value(&body.delegate).unwrap_or(Value::Null);
+    let limits = serde_json::to_value(&body.limits).unwrap_or(Value::Null);
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO wallet_grants (wallet_id, issuer, subject, delegate, limits, note, created_by, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING {GRANT_COLS}"
+    ))
+    .bind(id)
+    .bind(agents.issuer())
+    .bind(&body.delegate.subject)
+    .bind(&delegate)
+    .bind(&limits)
+    .bind(&body.note)
+    .bind(Uuid::parse_str(&claims.sub).ok())
+    .bind(body.expires_at)
+    .fetch_one(&s.native.pool)
+    .await;
+    match inserted {
+        Ok(r) => {
+            let gid: Uuid = r.get("id");
+            let name: String = row.get("name");
+            audit::record(
+                &s.native.pool,
+                Some(org),
+                Actor::of(&claims),
+                "wallet.grant",
+                Target {
+                    kind: "wallet",
+                    id: Some(id),
+                    name: Some(&name),
+                },
+                json!({ "grant_id": gid, "delegate": delegate, "limits": limits,
+                        "expires_at": body.expires_at }),
+            )
+            .await;
+            (StatusCode::CREATED, Json(grant_json(&r))).into_response()
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+async fn list_grants(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Err(r) = find_wallet(&s, org, id).await {
+        return r;
+    }
+    match sqlx::query(&format!(
+        "SELECT {GRANT_COLS} FROM wallet_grants WHERE wallet_id = $1 ORDER BY created_at"
+    ))
+    .bind(id)
+    .fetch_all(&s.native.pool)
+    .await
+    {
+        Ok(rows) => Json(json!({ "grants": rows.iter().map(grant_json).collect::<Vec<_>>() }))
+            .into_response(),
+        Err(e) => db_err(e),
+    }
+}
+
+async fn revoke_grant(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path((id, grant_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let row = match find_wallet(&s, org, id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let done = sqlx::query(
+        "UPDATE wallet_grants SET revoked_at = NOW()
+         WHERE id = $1 AND wallet_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(grant_id)
+    .bind(id)
+    .execute(&s.native.pool)
+    .await;
+    match done {
+        Ok(r) if r.rows_affected() == 1 => {
+            let name: String = row.get("name");
+            audit::record(
+                &s.native.pool,
+                Some(org),
+                Actor::of(&claims),
+                "wallet.revoke",
+                Target {
+                    kind: "wallet",
+                    id: Some(id),
+                    name: Some(&name),
+                },
+                json!({ "grant_id": grant_id }),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(_) => err(StatusCode::NOT_FOUND, "grant not found or already revoked"),
+        Err(e) => db_err(e),
+    }
+}
+
+async fn list_signatures(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Err(r) = find_wallet(&s, org, id).await {
+        return r;
+    }
+    let rows = sqlx::query(
+        "SELECT id, grant_id, kind, chain_id, to_address, value_wei::text AS value_wei,
+                cost_wei::text AS cost_wei, tx_hash, agent_subject, agent_device,
+                agent_instance, created_at
+         FROM wallet_signatures WHERE wallet_id = $1 ORDER BY id DESC LIMIT 500",
+    )
+    .bind(id)
+    .fetch_all(&s.native.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let list: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.get::<i64, _>("id"),
+                        "grant_id": r.get::<Option<Uuid>, _>("grant_id"),
+                        "kind": r.get::<String, _>("kind"),
+                        "chain_id": r.get::<Option<i64>, _>("chain_id"),
+                        "to": r.get::<Option<String>, _>("to_address"),
+                        "value_wei": r.get::<Option<String>, _>("value_wei"),
+                        "cost_wei": r.get::<Option<String>, _>("cost_wei"),
+                        "tx_hash": r.get::<Option<String>, _>("tx_hash"),
+                        "agent": {
+                            "subject": r.get::<String, _>("agent_subject"),
+                            "device": r.get::<Option<String>, _>("agent_device"),
+                            "instance": r.get::<Option<String>, _>("agent_instance"),
+                        },
+                        "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+                    })
+                })
+                .collect();
+            Json(json!({ "signatures": list })).into_response()
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+// ── Agents ───────────────────────────────────────────────────────────────────
+
+/// Verify the caller's Kith access token.
+async fn agent(s: &WalletState, headers: &HeaderMap) -> Result<AgentPrincipal, Response> {
+    let Some(agents) = &s.agents else {
+        return Err(err(StatusCode::NOT_FOUND, "agent access is not configured"));
+    };
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing Kith access token"))?;
+    agents.verify(token).await.map_err(|e| {
+        tracing::debug!("agent token refused: {e}");
+        err(StatusCode::UNAUTHORIZED, "invalid Kith access token")
+    })
+}
+
+/// A live grant on a live wallet.
+struct GrantRow {
+    id: Uuid,
+    wallet_id: Uuid,
+    org_id: Uuid,
+    wallet_name: String,
+    address: String,
+    key_sealed: Vec<u8>,
+    delegate: Delegate,
+    limits: Limits,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+fn parse_grant(r: &sqlx::postgres::PgRow) -> Option<GrantRow> {
+    // A grant that no longer parses (a format change) grants nothing.
+    let delegate: Delegate = serde_json::from_value(r.get("delegate")).ok()?;
+    let limits: Limits = serde_json::from_value(r.get("limits")).ok()?;
+    Some(GrantRow {
+        id: r.get("id"),
+        wallet_id: r.get("wallet_id"),
+        org_id: r.get("org_id"),
+        wallet_name: r.get("name"),
+        address: r.get("address"),
+        key_sealed: r.get("key_sealed"),
+        delegate,
+        limits,
+        expires_at: r.get("expires_at"),
+    })
+}
+
+const LIVE_GRANTS: &str = "SELECT g.id, g.wallet_id, g.delegate, g.limits, g.expires_at,
+            w.org_id, w.name, w.address, w.key_sealed
+     FROM wallet_grants g JOIN wallets w ON w.id = g.wallet_id
+     WHERE g.issuer = $1 AND g.subject = $2
+       AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > NOW())
+       AND w.archived_at IS NULL";
+
+async fn agent_list_wallets(State(s): State<WalletState>, headers: HeaderMap) -> Response {
+    let p = match agent(&s, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rows = sqlx::query(&format!("{LIVE_GRANTS} ORDER BY g.created_at"))
+        .bind(&p.issuer)
+        .bind(&p.subject)
+        .fetch_all(&s.native.pool)
+        .await;
+    match rows {
+        Ok(rows) => {
+            let list: Vec<Value> = rows
+                .iter()
+                .filter_map(parse_grant)
+                .filter(|g| g.delegate.matches(&p))
+                .map(|g| {
+                    json!({
+                        "id": g.wallet_id,
+                        "name": g.wallet_name,
+                        "chain": CHAIN_EVM,
+                        "address": g.address,
+                        "grant": { "id": g.id, "limits": g.limits, "expires_at": g.expires_at },
+                    })
+                })
+                .collect();
+            Json(json!({ "wallets": list })).into_response()
+        }
+        Err(e) => db_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignTransaction {
+    pub chain_id: u64,
+    pub nonce: Value,
+    pub to: String,
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    pub data: Option<String>,
+    pub gas_limit: Value,
+    pub max_fee_per_gas: Value,
+    pub max_priority_fee_per_gas: Value,
+}
+
+impl SignTransaction {
+    fn into_tx(self) -> anyhow::Result<Eip1559Tx> {
+        let small = |v: &Value, n: &str| -> anyhow::Result<u64> {
+            u64::try_from(parse_amount(v)?).map_err(|_| anyhow::anyhow!("{n} is out of range"))
+        };
+        let data = match self.data.as_deref() {
+            None | Some("") | Some("0x") => vec![],
+            Some(d) => hex_decode_0x(d).map_err(|_| anyhow::anyhow!("data must be hex"))?,
+        };
+        if data.len() > MAX_DATA_BYTES {
+            anyhow::bail!("data is too long");
+        }
+        Ok(Eip1559Tx {
+            chain_id: self.chain_id,
+            nonce: small(&self.nonce, "nonce")?,
+            max_priority_fee_per_gas: parse_amount(&self.max_priority_fee_per_gas)?,
+            max_fee_per_gas: parse_amount(&self.max_fee_per_gas)?,
+            gas_limit: small(&self.gas_limit, "gas_limit")?,
+            to: Address::parse(&self.to)?,
+            value: self
+                .value
+                .as_ref()
+                .map(parse_amount)
+                .transpose()?
+                .unwrap_or(0),
+            data,
+        })
+    }
+}
+
+/// What an agent wants signed.
+enum Request {
+    Tx(Eip1559Tx),
+    Message(Vec<u8>),
+}
+
+/// Pick the caller's grant on the wallet, check it allows `req`, sign, and record
+/// it. Runs in one database transaction holding the grant rows, so two requests
+/// at once cannot both spend the same 24-hour allowance.
+async fn sign_for_agent(
+    s: &WalletState,
+    p: &AgentPrincipal,
+    wallet_id: Uuid,
+    req: Request,
+) -> Response {
+    let mut tx = match s.native.pool.begin().await {
+        Ok(t) => t,
+        Err(e) => return db_err(e),
+    };
+    let rows = sqlx::query(&format!(
+        "{LIVE_GRANTS} AND g.wallet_id = $3 ORDER BY g.created_at FOR UPDATE OF g, w"
+    ))
+    .bind(&p.issuer)
+    .bind(&p.subject)
+    .bind(wallet_id)
+    .fetch_all(&mut *tx)
+    .await;
+    let grants: Vec<GrantRow> = match rows {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(parse_grant)
+            .filter(|g| g.delegate.matches(p))
+            .collect(),
+        Err(e) => return db_err(e),
+    };
+    // Not found, whether the wallet is missing or just not granted to this caller.
+    if grants.is_empty() {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no wallet granted to you with that id",
+        );
+    }
+
+    // The first grant that allows it.
+    let mut refusal = String::new();
+    let mut chosen: Option<(&GrantRow, u128)> = None;
+    for g in &grants {
+        let verdict = match &req {
+            Request::Tx(t) => {
+                let spent: Option<String> = match sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(cost_wei), 0)::text FROM wallet_signatures
+                     WHERE grant_id = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+                )
+                .bind(g.id)
+                .fetch_one(&mut *tx)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => return db_err(e),
+                };
+                let spent = spent
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .unwrap_or(u128::MAX);
+                g.limits.check_tx(t, spent)
+            }
+            Request::Message(_) => g.limits.check_message().map(|_| 0),
+        };
+        match verdict {
+            Ok(cost) => {
+                chosen = Some((g, cost));
+                break;
+            }
+            Err(d) => refusal = d.0,
+        }
+    }
+    let actor = Actor {
+        id: None,
+        kind: "kith_agent",
+        email: None,
+    };
+    let who = json!({ "subject": p.subject, "device": p.device, "instance": p.instance,
+                      "jti": p.jti, "issuer": p.issuer });
+    let Some((g, cost)) = chosen else {
+        drop(tx);
+        let g = &grants[0];
+        audit::record(
+            &s.native.pool,
+            Some(g.org_id),
+            actor,
+            "wallet.sign_denied",
+            Target {
+                kind: "wallet",
+                id: Some(wallet_id),
+                name: Some(&g.wallet_name),
+            },
+            json!({ "agent": who, "reason": refusal }),
+        )
+        .await;
+        return err(StatusCode::FORBIDDEN, refusal);
+    };
+
+    let key = match wallet::open_key(&s.native.crypto, &g.key_sealed, &g.address) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("wallet {wallet_id}: {e}");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot open this wallet's key",
+            );
+        }
+    };
+
+    let (kind, body, record) = match &req {
+        Request::Tx(t) => {
+            let signed = match key.sign_eip1559(t) {
+                Ok(x) => x,
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            let hash = format!("0x{}", hex_encode(&signed.hash));
+            (
+                "transaction",
+                json!({
+                    "raw_transaction": format!("0x{}", hex_encode(&signed.raw)),
+                    "hash": hash,
+                    "from": g.address,
+                    "cost_wei": cost.to_string(),
+                    "grant_id": g.id,
+                }),
+                (
+                    Some(t.chain_id as i64),
+                    Some(t.to.to_string()),
+                    Some(t.value.to_string()),
+                    Some(hash),
+                ),
+            )
+        }
+        Request::Message(m) => {
+            let sig = match key.sign_message(m) {
+                Ok(x) => x,
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+            (
+                "message",
+                json!({
+                    "signature": format!("0x{}", hex_encode(&sig)),
+                    "address": g.address,
+                    "grant_id": g.id,
+                }),
+                (None, None, None, None),
+            )
+        }
+    };
+    drop(key);
+
+    let (chain_id, to, value, hash) = record;
+    let inserted = sqlx::query(
+        "INSERT INTO wallet_signatures
+            (wallet_id, grant_id, kind, chain_id, to_address, value_wei, cost_wei, tx_hash,
+             agent_subject, agent_device, agent_instance, token_jti)
+         VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8, $9, $10, $11, $12)",
+    )
+    .bind(wallet_id)
+    .bind(g.id)
+    .bind(kind)
+    .bind(chain_id)
+    .bind(&to)
+    .bind(&value)
+    .bind(cost.to_string())
+    .bind(&hash)
+    .bind(&p.subject)
+    .bind(&p.device)
+    .bind(&p.instance)
+    .bind(&p.jti)
+    .execute(&mut *tx)
+    .await;
+    // Not recorded, not returned: the record is what the daily limit counts.
+    if let Err(e) = inserted {
+        return db_err(e);
+    }
+    if let Err(e) = tx.commit().await {
+        return db_err(e);
+    }
+    audit::record(
+        &s.native.pool,
+        Some(g.org_id),
+        actor,
+        if kind == "transaction" {
+            "wallet.sign_transaction"
+        } else {
+            "wallet.sign_message"
+        },
+        Target {
+            kind: "wallet",
+            id: Some(wallet_id),
+            name: Some(&g.wallet_name),
+        },
+        json!({ "agent": who, "grant_id": g.id, "chain_id": chain_id, "to": to,
+                "value_wei": value, "cost_wei": cost.to_string(), "tx_hash": hash,
+                "grant_expires_at": g.expires_at }),
+    )
+    .await;
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn agent_sign_transaction(
+    State(s): State<WalletState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SignTransaction>,
+) -> Response {
+    let p = match agent(&s, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let tx = match body.into_tx() {
+        Ok(t) => t,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    sign_for_agent(&s, &p, id, Request::Tx(tx)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignMessage {
+    /// UTF-8 text.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Or bytes, as hex.
+    #[serde(default)]
+    pub message_hex: Option<String>,
+}
+
+async fn agent_sign_message(
+    State(s): State<WalletState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SignMessage>,
+) -> Response {
+    let p = match agent(&s, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let msg = match (body.message, body.message_hex) {
+        (Some(m), None) => m.into_bytes(),
+        (None, Some(h)) => match hex_decode_0x(&h) {
+            Ok(b) => b,
+            Err(_) => return err(StatusCode::BAD_REQUEST, "message_hex must be hex"),
+        },
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "give exactly one of message, message_hex",
+            )
+        }
+    };
+    if msg.len() > MAX_MESSAGE_BYTES {
+        return err(StatusCode::BAD_REQUEST, "message is too long");
+    }
+    sign_for_agent(&s, &p, id, Request::Message(msg)).await
+}

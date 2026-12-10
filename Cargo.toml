@@ -44,6 +44,10 @@ rand = "0.8"
 base64 = "0.22"
 sha2 = "0.10"
 hmac = "0.12"
+# Crypto wallets: secp256k1 signing and Keccak-256 (Ethereum)
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
+zeroize = "1"
 
 # JWT
 jsonwebtoken = "9"
