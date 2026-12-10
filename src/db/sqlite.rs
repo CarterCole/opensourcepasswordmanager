@@ -1,26 +1,30 @@
 //! SQLite backend — full implementation for zero-dependency local/demo use.
-use crate::db::{models::*, DbError, EncryptResult, Result, SecretBackend};
+use crate::db::{
+    models::*, DbError, DecryptFn, EncryptResult, Result, SecretBackend, SecretBinding, StoredValue,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{Pool, Row, Sqlite};
 use uuid::Uuid;
 
-type EncryptFn = std::sync::Arc<dyn Fn(&[u8]) -> anyhow::Result<EncryptResult> + Send + Sync>;
-type DecryptFn =
-    std::sync::Arc<dyn Fn(&[u8], &[u8], &[u8]) -> anyhow::Result<Vec<u8>> + Send + Sync>;
+type EncryptFn = std::sync::Arc<crate::db::EncryptFn>;
+type DecryptFnArc = std::sync::Arc<DecryptFn>;
 
 #[derive(Clone)]
 pub struct SqliteBackend {
     pool: Pool<Sqlite>,
     encrypt: EncryptFn,
-    decrypt: DecryptFn,
+    decrypt: DecryptFnArc,
 }
 
 impl SqliteBackend {
     pub fn new(
         pool: Pool<Sqlite>,
-        encrypt: impl Fn(&[u8]) -> anyhow::Result<EncryptResult> + Send + Sync + 'static,
-        decrypt: impl Fn(&[u8], &[u8], &[u8]) -> anyhow::Result<Vec<u8>> + Send + Sync + 'static,
+        encrypt: impl Fn(&[u8], &SecretBinding) -> anyhow::Result<EncryptResult> + Send + Sync + 'static,
+        decrypt: impl Fn(&StoredValue<'_>, &SecretBinding) -> anyhow::Result<Vec<u8>>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self {
             pool,
@@ -75,11 +79,18 @@ fn parse_uuid(row: &sqlx::sqlite::SqliteRow, col: &str) -> Result<Uuid> {
 impl SecretBackend for SqliteBackend {
     async fn create_secret(&self, input: WriteSecret) -> Result<SecretValue> {
         let kek_id = self.ensure_kek().await?;
-        let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
-
         let secret_id = Uuid::new_v4();
         let version_id = Uuid::new_v4();
         let n = now();
+        let binding = SecretBinding {
+            environment_id: input.environment_id,
+            path: input.path.clone(),
+            name: input.name.clone(),
+            secret_id,
+            version_num: 1,
+        };
+        let enc = (self.encrypt)(&input.plaintext, &binding)
+            .map_err(|e| DbError::Invalid(e.to_string()))?;
 
         sqlx::query(
             "INSERT OR IGNORE INTO data_encryption_keys (id, kek_version_id, encrypted_dek) VALUES (?, ?, ?)",
@@ -102,8 +113,9 @@ impl SecretBackend for SqliteBackend {
 
         sqlx::query(
             "INSERT INTO secret_versions
-             (id, secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_at)
-             VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+             (id, secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_at,
+              aad_version)
+             VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)",
         )
         .bind(version_id.to_string())
         .bind(secret_id.to_string())
@@ -112,6 +124,7 @@ impl SecretBackend for SqliteBackend {
         .bind(&enc.nonce)
         .bind(&input.value_type)
         .bind(&n)
+        .bind(enc.aad_version)
         .execute(&self.pool)
         .await
         .map_err(DbError::Sqlx)?;
@@ -166,7 +179,7 @@ impl SecretBackend for SqliteBackend {
                         sv.id as v_id, sv.secret_id, sv.version_num, sv.dek_id,
                         sv.encrypted_value, sv.nonce, sv.value_type,
                         sv.created_at as v_ca, sv.created_by, sv.deleted_at as v_da, sv.destroyed_at,
-                        dk.encrypted_dek
+                        sv.aad_version, dk.encrypted_dek
                  FROM secrets s
                  JOIN secret_versions sv ON sv.secret_id = s.id AND sv.version_num = ?
                       AND sv.deleted_at IS NULL AND sv.destroyed_at IS NULL
@@ -182,7 +195,7 @@ impl SecretBackend for SqliteBackend {
                         sv.id as v_id, sv.secret_id, sv.version_num, sv.dek_id,
                         sv.encrypted_value, sv.nonce, sv.value_type,
                         sv.created_at as v_ca, sv.created_by, sv.deleted_at as v_da, sv.destroyed_at,
-                        dk.encrypted_dek
+                        sv.aad_version, dk.encrypted_dek
                  FROM secrets s
                  JOIN secret_versions sv ON sv.secret_id = s.id
                  JOIN data_encryption_keys dk ON dk.id = sv.dek_id
@@ -202,8 +215,22 @@ impl SecretBackend for SqliteBackend {
         let ct: Vec<u8> = row.try_get("encrypted_value").map_err(DbError::Sqlx)?;
         let nonce: Vec<u8> = row.try_get("nonce").map_err(DbError::Sqlx)?;
         let dek: Vec<u8> = row.try_get("encrypted_dek").map_err(DbError::Sqlx)?;
+        let binding = SecretBinding {
+            environment_id: parse_uuid(&row, "environment_id")?,
+            path: row.try_get("path").map_err(DbError::Sqlx)?,
+            name: row.try_get("name").map_err(DbError::Sqlx)?,
+            secret_id: parse_uuid(&row, "s_id")?,
+            version_num: row.try_get("version_num").map_err(DbError::Sqlx)?,
+        };
+        let stored = StoredValue {
+            ciphertext: &ct,
+            nonce: &nonce,
+            encrypted_dek: &dek,
+            dek_id: parse_uuid(&row, "dek_id")?,
+            aad_version: row.try_get("aad_version").map_err(DbError::Sqlx)?,
+        };
         let plaintext =
-            (self.decrypt)(&ct, &nonce, &dek).map_err(|e| DbError::Invalid(e.to_string()))?;
+            (self.decrypt)(&stored, &binding).map_err(|e| DbError::Invalid(e.to_string()))?;
 
         let value_type: String = row
             .try_get("value_type")
@@ -250,8 +277,14 @@ impl SecretBackend for SqliteBackend {
 
     async fn update_secret(&self, secret_id: Uuid, input: WriteSecret) -> Result<SecretValue> {
         let kek_id = self.ensure_kek().await?;
-        let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
         let n = now();
+        // Bind to the record as stored, not to what the caller says it is.
+        let secret_row = sqlx::query("SELECT environment_id, path, name FROM secrets WHERE id = ?")
+            .bind(secret_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(DbError::Sqlx)?
+            .ok_or(DbError::NotFound)?;
 
         let max_v: i32 = sqlx::query(
             "SELECT COALESCE(MAX(version_num), 0) FROM secret_versions WHERE secret_id = ?",
@@ -265,6 +298,15 @@ impl SecretBackend for SqliteBackend {
 
         let new_v = max_v + 1;
         let version_id = Uuid::new_v4();
+        let binding = SecretBinding {
+            environment_id: parse_uuid(&secret_row, "environment_id")?,
+            path: secret_row.try_get("path").map_err(DbError::Sqlx)?,
+            name: secret_row.try_get("name").map_err(DbError::Sqlx)?,
+            secret_id,
+            version_num: new_v,
+        };
+        let enc = (self.encrypt)(&input.plaintext, &binding)
+            .map_err(|e| DbError::Invalid(e.to_string()))?;
 
         sqlx::query(
             "INSERT OR IGNORE INTO data_encryption_keys (id, kek_version_id, encrypted_dek) VALUES (?, ?, ?)",
@@ -273,12 +315,12 @@ impl SecretBackend for SqliteBackend {
         .execute(&self.pool).await.map_err(DbError::Sqlx)?;
 
         sqlx::query(
-            "INSERT INTO secret_versions (id, secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO secret_versions (id, secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_at, aad_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(version_id.to_string()).bind(secret_id.to_string()).bind(new_v)
         .bind(enc.dek_id.to_string()).bind(&enc.ciphertext).bind(&enc.nonce)
-        .bind(&input.value_type).bind(&n)
+        .bind(&input.value_type).bind(&n).bind(enc.aad_version)
         .execute(&self.pool).await.map_err(DbError::Sqlx)?;
 
         sqlx::query(

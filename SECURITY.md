@@ -25,6 +25,7 @@ The server **fails closed** and will refuse to start without a strong secret:
 |----------|-------------|
 | `SECRETD_JWT_SECRET` | **Required.** ≥ 32 chars, not the example value. Generate with `openssl rand -base64 48`. Anyone who knows this can forge sessions. |
 | `SECRETD_KEK` / `SECRETD_KEK_ID` | **Required.** 32-byte base64 master key. Generate with `openssl rand -base64 32` (key) and `uuidgen` (id). Loss of the KEK means loss of all secrets. |
+| `SECRETD_LEGACY_CIPHERTEXT` | **Recommended after upgrading:** `reject`. Values written by earlier releases are not bound to their record; the default `accept` reads them and re-encrypts them bound at startup. Set `reject` once every instance is upgraded and has started once, so the old format cannot be used to move a value. Startup logs how many legacy values are left. |
 | `SECRETD_DEV_ROOT_TOKEN` | **Optional, dev only.** A master bypass token. Leave **unset** in production — there is no default. |
 
 Run the server behind TLS (a reverse proxy is fine); it does not terminate TLS
@@ -51,8 +52,11 @@ These are documented so operators can make informed decisions:
 - **The audit log is an ordinary table.** It is not tamper-evident, the database
   role the server uses can rewrite it, refused requests are not recorded, and there
   is no API to read it.
-- **Ciphertext is not bound to its secret.** Someone who can write to the database
-  can move one secret's encrypted rows under another secret's name.
+- **Values stored before binding (below) can be laundered once.** The upgrade
+  re-encrypts each legacy row bound to the row it is in, so a value that had
+  already been moved under another name before the upgrade stays there. Until
+  `SECRETD_LEGACY_CIPHERTEXT=reject` is set, a row marked as legacy is still read
+  without the binding check, so an old backup's ciphertext can be put back.
 - **The Compose file runs the server as the PostgreSQL superuser** (`POSTGRES_USER`).
   Create a separate, unprivileged role for production.
 - **One open dependency advisory in the build:** RUSTSEC-2026-0459 (the SQLite C
@@ -70,6 +74,17 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **Ciphertext is bound to its secret.** Someone who could write to the database
+  could copy one secret's encrypted value, its nonce and its data key into another
+  secret's row (or move a secret's row to another path), and the server would serve
+  it as that secret; the same held for TOTP seeds between users. Each value is now
+  encrypted with its record as AES-GCM associated data (environment, path, name,
+  secret id and version number, and the data key's own id for the wrapped key), and
+  a TOTP seed with its user's id, so a moved value fails to decrypt. Existing data is
+  re-encrypted at startup, in batches that each commit atomically: an interrupted
+  start leaves every row readable, and the next one carries on. Once every instance
+  runs this release and has started once, set `SECRETD_LEGACY_CIPHERTEXT=reject` so
+  the old unbound format is refused outright (see "Secure configuration").
 - **An `admin` can no longer mint an `owner` token.** `auth/token/create` let any
   root-equivalent token (`admin`, `root`, `sudo`) create a child holding `owner`, and
   the admin API accepted it as an owner: an admin could then grant itself the owner

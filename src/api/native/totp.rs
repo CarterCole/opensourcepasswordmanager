@@ -136,17 +136,20 @@ pub async fn enroll(
     }
 
     let secret = TotpService::generate_secret();
-    let sealed = match s.crypto.seal(secret.as_bytes()) {
+    let sealed = match crate::auth::totp::seal_seed(&s.crypto, uid, &secret) {
         Ok(b) => b,
         Err(e) => return crate::api::internal_error(e),
     };
 
     // Store the (not-yet-active) sealed secret.
     if let Err(e) = sqlx::query(
-        "UPDATE users SET totp_secret_encrypted = $1, totp_enrolled_at = NULL WHERE id = $2",
+        "UPDATE users SET totp_secret_encrypted = $1, totp_secret_aad_version = $3,
+                          totp_enrolled_at = NULL
+         WHERE id = $2",
     )
     .bind(&sealed)
     .bind(uid)
+    .bind(crate::core::crypto::AAD_V1)
     .execute(&s.pool)
     .await
     {
@@ -180,10 +183,12 @@ pub async fn verify(
         Err(r) => return r,
     };
 
-    let row = match sqlx::query("SELECT email, totp_secret_encrypted FROM users WHERE id = $1")
-        .bind(uid)
-        .fetch_optional(&s.pool)
-        .await
+    let row = match sqlx::query(
+        "SELECT email, totp_secret_encrypted, totp_secret_aad_version FROM users WHERE id = $1",
+    )
+    .bind(uid)
+    .fetch_optional(&s.pool)
+    .await
     {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -205,12 +210,8 @@ pub async fn verify(
             .into_response();
     };
 
-    let secret = match s
-        .crypto
-        .open(&sealed)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-    {
+    let aad_version: i16 = row.get("totp_secret_aad_version");
+    let secret = match crate::auth::totp::open_seed(&s.crypto, uid, &sealed, aad_version).ok() {
         Some(sec) => sec,
         None => {
             return (
@@ -275,7 +276,8 @@ pub async fn disable(
     };
 
     let row = match sqlx::query(
-        "SELECT email, totp_secret_encrypted, totp_enrolled_at FROM users WHERE id = $1",
+        "SELECT email, totp_secret_encrypted, totp_secret_aad_version, totp_enrolled_at
+         FROM users WHERE id = $1",
     )
     .bind(uid)
     .fetch_optional(&s.pool)
@@ -312,9 +314,9 @@ pub async fn disable(
         Ok(k) => k,
         Err(r) => return r,
     };
+    let aad_version: i16 = row.get("totp_secret_aad_version");
     let valid = sealed
-        .and_then(|b| s.crypto.open(&b).ok())
-        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|b| crate::auth::totp::open_seed(&s.crypto, uid, &b, aad_version).ok())
         .map(|secret| TotpService::verify_once(uid, &secret, &body.code, &email))
         .unwrap_or(false);
     if !valid {
