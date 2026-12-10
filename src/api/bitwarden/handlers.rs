@@ -54,30 +54,38 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>
     };
 
     // The session's subject is the API key, so revoking the key ends the session too.
-    let (subject, org_id, roles): (Uuid, Uuid, Vec<String>) = if let Some(ref pool) = state.pg_pool
-    {
-        match crate::api::native::keys::resolve_api_key(pool, client_secret).await {
-            Ok(resolved) => (
-                resolved.key_id,
-                resolved.org_id,
-                resolved.role.into_iter().collect(),
-            ),
-            Err(_) => return invalid(),
-        }
-    } else if state.dev_root_token.as_deref().is_some_and(|root| {
-        crate::auth::constant_time_eq(root.as_bytes(), client_secret.as_bytes())
-    }) {
-        (Uuid::new_v4(), state.default_org_id, vec!["owner".into()])
-    } else {
-        return invalid();
-    };
+    // It carries the key's policies (its role narrowed by its scopes) and stays in
+    // the key's namespace, so it can do no more than the key itself.
+    let (subject, org_id, roles, ns): (Uuid, Uuid, Vec<String>, String) =
+        if let Some(ref pool) = state.pg_pool {
+            match crate::api::native::keys::resolve_api_key(pool, client_secret).await {
+                Ok(resolved) => (
+                    resolved.key_id,
+                    resolved.org_id,
+                    resolved.policies(),
+                    resolved.scope.namespace().to_string(),
+                ),
+                Err(_) => return invalid(),
+            }
+        } else if state.dev_root_token.as_deref().is_some_and(|root| {
+            crate::auth::constant_time_eq(root.as_bytes(), client_secret.as_bytes())
+        }) {
+            (
+                Uuid::new_v4(),
+                state.default_org_id,
+                vec!["owner".into()],
+                String::new(),
+            )
+        } else {
+            return invalid();
+        };
 
     // Issue a real JWT so protected routes can validate it
     // If signing fails, say so: a made-up token would look like success and then be
     // refused everywhere.
     let access_token = match state
         .sessions
-        .issue(subject, org_id, &client_id, roles, true, 3600)
+        .issue_in_namespace(subject, org_id, &client_id, roles, true, 3600, &ns)
     {
         Ok(t) => t,
         Err(e) => {

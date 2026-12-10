@@ -163,16 +163,17 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
             });
         }
     }
-    // API key (Postgres only) — the key's role becomes its policy.
+    // API key (Postgres only) — the key's role, narrowed by its scopes, becomes its
+    // policy; a namespace scope confines it as a token issued there would be.
     if let Some(ref pool) = state.pg_pool {
         if let Ok(resolved) = crate::api::native::keys::resolve_api_key(pool, token).await {
-            let policies = resolved.role.into_iter().collect();
+            let policies = resolved.policies();
             return Some(VaultClaims {
                 token: token.to_string(),
                 org_id: resolved.org_id,
                 user_id: Some(resolved.key_id),
                 api_key: None,
-                token_ns: String::new(),
+                token_ns: resolved.scope.namespace().to_string(),
                 namespace: String::new(),
                 policies,
                 expires_at: resolved.expires_at.map(|t| t.timestamp()),
