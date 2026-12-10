@@ -349,7 +349,9 @@ async fn scopes_are_checked_when_made_and_confine_wallet_administration() {
     .execute(&pool)
     .await
     .unwrap();
-    let org: Uuid = sqlx::query_scalar("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
+    // By slug: the other test here makes (and deletes) its own organization at the
+    // same time, which on a fresh database can be the oldest.
+    let org: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = 'default'")
         .fetch_one(&pool)
         .await
         .unwrap();

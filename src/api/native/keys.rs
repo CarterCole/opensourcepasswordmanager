@@ -110,10 +110,16 @@ pub async fn create_key(
         Err(e) => return crate::api::internal_error(e),
     };
 
-    // Use first org for now; multi-org comes with full RBAC
-    let org_row = sqlx::query("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
-        .fetch_optional(&s.pool)
-        .await;
+    // The caller's organization: wallet scopes are checked against it, and the key
+    // acts in it. A caller with none (a dev root token) gets the first one.
+    let org_row = sqlx::query(
+        "SELECT id FROM organizations
+         ORDER BY (id::text = $1) DESC, created_at
+         LIMIT 1",
+    )
+    .bind(&claims.org)
+    .fetch_optional(&s.pool)
+    .await;
     let org_id: Uuid = match org_row {
         Ok(Some(r)) => r.get("id"),
         _ => {
