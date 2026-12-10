@@ -59,12 +59,15 @@ async fn main() -> Result<()> {
             .await
             .context("SQLite migrations failed")?;
             let ids = bootstrap_sqlite(&pool).await?;
+            core::rebind::run_sqlite(&pool, &crypto)
+                .await
+                .context("re-encrypting legacy secrets")?;
             let c1 = crypto.clone();
             let c2 = crypto.clone();
             let b: Arc<dyn db::SecretBackend> = Arc::new(db::sqlite::SqliteBackend::new(
                 pool.clone(),
-                move |pt: &[u8]| c1.encrypt(pt),
-                move |ct, n, d| c2.decrypt(ct, n, d),
+                move |pt: &[u8], b: &db::SecretBinding| c1.encrypt(pt, b),
+                move |v: &db::StoredValue<'_>, b: &db::SecretBinding| c2.decrypt(v, b),
             ));
             (b, Pools::Sqlite(pool), ids)
         } else {
@@ -80,12 +83,15 @@ async fn main() -> Result<()> {
             .await
             .context("PostgreSQL migrations failed")?;
             let ids = bootstrap_postgres(&pool).await?;
+            core::rebind::run_postgres(&pool, &crypto)
+                .await
+                .context("re-encrypting legacy secrets")?;
             let c1 = crypto.clone();
             let c2 = crypto.clone();
             let b: Arc<dyn db::SecretBackend> = Arc::new(db::postgres::PostgresBackend::new(
                 pool.clone(),
-                move |pt: &[u8]| c1.encrypt(pt),
-                move |ct, n, d| c2.decrypt(ct, n, d),
+                move |pt: &[u8], b: &db::SecretBinding| c1.encrypt(pt, b),
+                move |v: &db::StoredValue<'_>, b: &db::SecretBinding| c2.decrypt(v, b),
             ));
             (b, Pools::Postgres(pool), ids)
         };

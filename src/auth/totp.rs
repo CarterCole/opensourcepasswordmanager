@@ -2,7 +2,7 @@
 //!
 //! The TOTP seed is generated server-side, shown to the user once as an
 //! `otpauth://` provisioning URI (and QR), and stored only in encrypted form
-//! (see [`crate::core::CryptoEngine::seal`]). Enrollment is confirmed by a
+//! (see [`seal_seed`]), bound to the user's row. Enrollment is confirmed by a
 //! verify step so a mistyped seed can never lock a user out.
 
 use anyhow::{anyhow, Result};
@@ -15,6 +15,35 @@ const STEP: u64 = 30;
 const SKEW: u8 = 1; // accept the adjacent window on each side
 const DIGITS: usize = 6;
 const ISSUER: &str = "secretd";
+
+/// What a TOTP seed is sealed as, with the user's id (see [`crate::core::crypto::seal_context`]).
+pub const SEED_SEAL_KIND: &str = "users.totp_secret";
+
+/// Seal a user's TOTP seed for `users.totp_secret_encrypted`, bound to that user, so
+/// a seed copied into another user's row does not open there. Store it with
+/// `totp_secret_aad_version` = [`crate::core::crypto::AAD_V1`].
+pub fn seal_seed(crypto: &crate::core::CryptoEngine, user_id: Uuid, seed: &str) -> Result<Vec<u8>> {
+    crypto.seal_bound(
+        seed.as_bytes(),
+        &crate::core::crypto::seal_context(SEED_SEAL_KIND, user_id),
+    )
+}
+
+/// Open a user's sealed TOTP seed; `aad_version` is the row's `totp_secret_aad_version`.
+pub fn open_seed(
+    crypto: &crate::core::CryptoEngine,
+    user_id: Uuid,
+    sealed: &[u8],
+    aad_version: i16,
+) -> Result<String> {
+    let bytes = crypto.open_versioned(
+        sealed,
+        aad_version,
+        &crate::core::crypto::seal_context(SEED_SEAL_KIND, user_id),
+        &format!("the TOTP seed of user {user_id}"),
+    )?;
+    String::from_utf8(bytes).map_err(|_| anyhow!("TOTP seed is not UTF-8"))
+}
 
 pub struct TotpService;
 

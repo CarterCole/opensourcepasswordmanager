@@ -29,7 +29,7 @@ use opensourcepasswordmanager::{
     },
     auth::{ApiKeyService, SessionService},
     core::{CryptoEngine, SecretStore},
-    db::{postgres::PostgresBackend, SecretBackend},
+    db::{postgres::PostgresBackend, SecretBackend, SecretBinding, StoredValue},
 };
 
 const ROOT: &str = "test-token";
@@ -966,8 +966,8 @@ async fn api_key_roles_are_enforced() {
     let (enc, dec) = (crypto.clone(), crypto.clone());
     let db: Arc<dyn SecretBackend> = Arc::new(PostgresBackend::new(
         pool.clone(),
-        move |pt: &[u8]| enc.encrypt(pt),
-        move |ct, n, d| dec.decrypt(ct, n, d),
+        move |pt: &[u8], b: &SecretBinding| enc.encrypt(pt, b),
+        move |v: &StoredValue<'_>, b: &SecretBinding| dec.decrypt(v, b),
     ));
     let app = mount(AppState {
         store: Arc::new(SecretStore::new(db.clone(), crypto)),

@@ -19,7 +19,9 @@ use opensourcepasswordmanager::{
     },
     auth::SessionService,
     core::{CryptoEngine, SecretStore},
-    db::{postgres::PostgresBackend, sqlite::SqliteBackend, SecretBackend},
+    db::{
+        postgres::PostgresBackend, sqlite::SqliteBackend, SecretBackend, SecretBinding, StoredValue,
+    },
 };
 
 fn crypto() -> Arc<CryptoEngine> {
@@ -178,8 +180,8 @@ async fn sqlite() {
     let (enc, dec) = (crypto(), crypto());
     let db = SqliteBackend::new(
         pool.clone(),
-        move |pt: &[u8]| enc.encrypt(pt),
-        move |ct, n, d| dec.decrypt(ct, n, d),
+        move |pt: &[u8], b: &SecretBinding| enc.encrypt(pt, b),
+        move |v: &StoredValue<'_>, b: &SecretBinding| dec.decrypt(v, b),
     );
     let (vault, aws) = apps(Arc::new(db), org, env);
     lifecycle(vault.clone()).await;
@@ -220,8 +222,8 @@ async fn postgres() {
     let (enc, dec) = (crypto(), crypto());
     let db = PostgresBackend::new(
         pool.clone(),
-        move |pt: &[u8]| enc.encrypt(pt),
-        move |ct, n, d| dec.decrypt(ct, n, d),
+        move |pt: &[u8], b: &SecretBinding| enc.encrypt(pt, b),
+        move |v: &StoredValue<'_>, b: &SecretBinding| dec.decrypt(v, b),
     );
     let (vault, aws) = apps(Arc::new(db), org, env);
     lifecycle(vault.clone()).await;

@@ -158,8 +158,13 @@ async fn enforce_totp(
     credentials: &serde_json::Value,
 ) -> TotpOutcome {
     let row = match sqlx::query(
-        "SELECT totp_enrolled_at, totp_secret_encrypted, backup_codes_hash FROM users WHERE id = $1",
-    ).bind(user_id).fetch_optional(&s.pool).await {
+        "SELECT totp_enrolled_at, totp_secret_encrypted, totp_secret_aad_version, backup_codes_hash
+         FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&s.pool)
+    .await
+    {
         Ok(Some(r)) => r,
         Ok(None) => return TotpOutcome::Ok,
         Err(e) => return TotpOutcome::Error(e.to_string()),
@@ -186,9 +191,12 @@ async fn enforce_totp(
     }
 
     let sealed: Option<Vec<u8>> = row.try_get("totp_secret_encrypted").ok().flatten();
-    let secret = sealed
-        .and_then(|b| s.crypto.open(&b).ok())
-        .and_then(|b| String::from_utf8(b).ok());
+    let aad_version: i16 = row.try_get("totp_secret_aad_version").unwrap_or(-1);
+    let secret = sealed.and_then(|b| {
+        crate::auth::totp::open_seed(&s.crypto, user_id, &b, aad_version)
+            .map_err(|e| tracing::warn!("TOTP seed of user {user_id}: {e}"))
+            .ok()
+    });
     if let Some(secret) = secret {
         if crate::auth::TotpService::verify_once(user_id, &secret, &code, email) {
             return TotpOutcome::Ok;

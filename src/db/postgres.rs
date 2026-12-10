@@ -1,26 +1,29 @@
 //! PostgreSQL backend implementation.
-use crate::db::{models::*, DbError, EncryptResult, Result, SecretBackend};
+use crate::db::{
+    models::*, DbError, DecryptFn, EncryptFn, EncryptResult, Result, SecretBackend, SecretBinding,
+    StoredValue,
+};
 use async_trait::async_trait;
 use sqlx::{Pool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-type EncryptFn = dyn Fn(&[u8]) -> anyhow::Result<EncryptResult> + Send + Sync;
-type DecryptFn = dyn Fn(&[u8], &[u8], &[u8]) -> anyhow::Result<Vec<u8>> + Send + Sync;
-
 #[derive(Clone)]
 pub struct PostgresBackend {
     pool: Pool<Postgres>,
-    /// encrypt(plaintext) → EncryptResult
+    /// encrypt(plaintext, record) → EncryptResult
     encrypt: std::sync::Arc<EncryptFn>,
-    /// decrypt(ciphertext, data_nonce, encrypted_dek_blob) → plaintext
+    /// decrypt(stored ciphertext, record) → plaintext
     decrypt: std::sync::Arc<DecryptFn>,
 }
 
 impl PostgresBackend {
     pub fn new(
         pool: Pool<Postgres>,
-        encrypt: impl Fn(&[u8]) -> anyhow::Result<EncryptResult> + Send + Sync + 'static,
-        decrypt: impl Fn(&[u8], &[u8], &[u8]) -> anyhow::Result<Vec<u8>> + Send + Sync + 'static,
+        encrypt: impl Fn(&[u8], &SecretBinding) -> anyhow::Result<EncryptResult> + Send + Sync + 'static,
+        decrypt: impl Fn(&StoredValue<'_>, &SecretBinding) -> anyhow::Result<Vec<u8>>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self {
             pool,
@@ -83,6 +86,17 @@ impl PostgresBackend {
     }
 }
 
+/// The record a version of `secret` is bound to.
+fn binding(secret: &Secret, version_num: i32) -> SecretBinding {
+    SecretBinding {
+        environment_id: secret.environment_id,
+        path: secret.path.clone(),
+        name: secret.name.clone(),
+        secret_id: secret.id,
+        version_num,
+    }
+}
+
 /// Record the KEK id a data key was wrapped with. `data_encryption_keys` has a
 /// foreign key to `kek_versions`; the key material itself is never stored.
 async fn register_kek(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<()> {
@@ -127,7 +141,8 @@ impl SecretBackend for PostgresBackend {
         })?;
         let secret = Self::row_to_secret(&secret_row);
 
-        let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
+        let enc = (self.encrypt)(&input.plaintext, &binding(&secret, 1))
+            .map_err(|e| DbError::Invalid(e.to_string()))?;
 
         register_kek(&mut tx, enc.kek_version_id).await?;
 
@@ -143,8 +158,9 @@ impl SecretBackend for PostgresBackend {
 
         let version_row = sqlx::query(
             "INSERT INTO secret_versions
-             (secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_by)
-             VALUES ($1, 1, $2, $3, $4, $5, $6)
+             (secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_by,
+              aad_version)
+             VALUES ($1, 1, $2, $3, $4, $5, $6, $7)
              RETURNING id, secret_id, version_num, dek_id, encrypted_value, nonce,
                        value_type, created_at, created_by, deleted_at, destroyed_at",
         )
@@ -154,6 +170,7 @@ impl SecretBackend for PostgresBackend {
         .bind(&enc.nonce)
         .bind(&input.value_type)
         .bind(input.actor_id)
+        .bind(enc.aad_version)
         .fetch_one(&mut *tx)
         .await?;
         let version = Self::row_to_version(&version_row);
@@ -200,7 +217,7 @@ impl SecretBackend for PostgresBackend {
         let version_row = if let Some(v) = version {
             sqlx::query(
                 "SELECT id, secret_id, version_num, dek_id, encrypted_value, nonce,
-                        value_type, created_at, created_by, deleted_at, destroyed_at
+                        value_type, created_at, created_by, deleted_at, destroyed_at, aad_version
                  FROM secret_versions
                  WHERE secret_id = $1 AND version_num = $2 AND destroyed_at IS NULL",
             )
@@ -212,7 +229,7 @@ impl SecretBackend for PostgresBackend {
         } else {
             sqlx::query(
                 "SELECT id, secret_id, version_num, dek_id, encrypted_value, nonce,
-                        value_type, created_at, created_by, deleted_at, destroyed_at
+                        value_type, created_at, created_by, deleted_at, destroyed_at, aad_version
                  FROM secret_versions
                  WHERE secret_id = $1
                  ORDER BY version_num DESC LIMIT 1",
@@ -235,7 +252,14 @@ impl SecretBackend for PostgresBackend {
             .ok_or_else(|| DbError::Invalid("DEK not found".into()))?;
 
         let encrypted_dek: Vec<u8> = dek_row.get("encrypted_dek");
-        let plaintext = (self.decrypt)(&sv.encrypted_value, &sv.nonce, &encrypted_dek)
+        let stored = StoredValue {
+            ciphertext: &sv.encrypted_value,
+            nonce: &sv.nonce,
+            encrypted_dek: &encrypted_dek,
+            dek_id: sv.dek_id,
+            aad_version: version_row.get("aad_version"),
+        };
+        let plaintext = (self.decrypt)(&stored, &binding(&secret, sv.version_num))
             .map_err(|e| DbError::Invalid(e.to_string()))?;
 
         let value_type = sv.value_type.clone();
@@ -271,7 +295,9 @@ impl SecretBackend for PostgresBackend {
             .execute(&mut *tx).await?;
         }
 
-        let enc = (self.encrypt)(&input.plaintext).map_err(|e| DbError::Invalid(e.to_string()))?;
+        let new_ver = cur_ver + 1;
+        let enc = (self.encrypt)(&input.plaintext, &binding(&secret, new_ver))
+            .map_err(|e| DbError::Invalid(e.to_string()))?;
 
         register_kek(&mut tx, enc.kek_version_id).await?;
 
@@ -285,11 +311,11 @@ impl SecretBackend for PostgresBackend {
         .execute(&mut *tx)
         .await?;
 
-        let new_ver = cur_ver + 1;
         let version_row = sqlx::query(
             "INSERT INTO secret_versions
-             (secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (secret_id, version_num, dek_id, encrypted_value, nonce, value_type, created_by,
+              aad_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING id, secret_id, version_num, dek_id, encrypted_value, nonce,
                        value_type, created_at, created_by, deleted_at, destroyed_at",
         )
@@ -300,6 +326,7 @@ impl SecretBackend for PostgresBackend {
         .bind(&enc.nonce)
         .bind(&input.value_type)
         .bind(input.actor_id)
+        .bind(enc.aad_version)
         .fetch_one(&mut *tx)
         .await?;
         let version = Self::row_to_version(&version_row);

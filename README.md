@@ -59,6 +59,8 @@ export SECRETD_LISTEN="0.0.0.0:8200"     # default
 # export SECRETD_DEV_ROOT_TOKEN=...      # dev only — leave UNSET in production
 # export SECRETD_CORS_ORIGINS=https://admin.example.com   # other sites allowed to call the
 #                                          API from a browser; none by default
+# export SECRETD_LEGACY_CIPHERTEXT=reject  # after upgrading every instance from a release
+#                                          before record-bound encryption (see SECURITY.md)
 
 cargo run --release --features embed-ui
 ```
