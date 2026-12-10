@@ -12,57 +12,127 @@ pub mod policy;
 
 use anyhow::{bail, Result};
 
-use crate::core::CryptoEngine;
-use evm::{Address, EvmKey};
+use crate::core::{crypto::seal_context, CryptoEngine};
+use evm::{hex_encode, Address, EvmKey};
 use hd::Seed;
+use uuid::Uuid;
 
 /// The chains a wallet can be for. Only EVM chains today.
 pub const CHAIN_EVM: &str = "evm";
 
-/// Seal a key for storage.
-pub fn seal_key(crypto: &CryptoEngine, key: &EvmKey) -> Result<Vec<u8>> {
-    crypto.seal(&key.secret_bytes())
+/// What a wallet's sealed key is bound to: the organization, the wallet's row and
+/// its address. A sealed key copied into another wallet's row, or a wallet row moved
+/// to another organization, does not open. Built with the shared
+/// [`seal_context`](crate::core::crypto::seal_context) helper; the organization and
+/// address are fixed-length (a UUID and 20 bytes of hex), so joining them into the
+/// label is unambiguous.
+pub fn key_context(org_id: Uuid, wallet_id: Uuid, address: &Address) -> Vec<u8> {
+    seal_context(
+        &format!("wallets.key:{org_id}:{}", hex_encode(&address.0)),
+        wallet_id,
+    )
 }
 
-/// Open a sealed key and check it is the wallet's: a sealed blob moved from another
-/// wallet's row must not sign as this one.
-pub fn open_key(crypto: &CryptoEngine, sealed: &[u8], address: &str) -> Result<EvmKey> {
-    let bytes = zeroize::Zeroizing::new(crypto.open(sealed)?);
+/// Seal a wallet's key for storage, bound to its record.
+pub fn seal_key(
+    crypto: &CryptoEngine,
+    org_id: Uuid,
+    wallet_id: Uuid,
+    key: &EvmKey,
+) -> Result<Vec<u8>> {
+    crypto.seal_bound(
+        &key.secret_bytes(),
+        &key_context(org_id, wallet_id, &key.address()),
+    )
+}
+
+/// Open a wallet's sealed key. It must have been sealed for this organization,
+/// wallet and address, and must still be the key of that address.
+pub fn open_key(
+    crypto: &CryptoEngine,
+    sealed: &[u8],
+    org_id: Uuid,
+    wallet_id: Uuid,
+    address: &str,
+) -> Result<EvmKey> {
+    let address = Address::parse(address)?;
+    let bytes = zeroize::Zeroizing::new(
+        crypto.open_bound(sealed, &key_context(org_id, wallet_id, &address))?,
+    );
     let key = EvmKey::from_bytes(&bytes)?;
-    if key.address() != Address::parse(address)? {
+    if key.address() != address {
         bail!("the sealed key does not belong to this wallet");
     }
     Ok(key)
 }
 
-/// Seal a seed for storage: the mnemonic, and the passphrase if it has one.
-pub fn seal_seed(crypto: &CryptoEngine, seed: &Seed) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let phrase = crypto.seal(seed.phrase().as_bytes())?;
+/// What a seed's sealed mnemonic (`part` = `"mnemonic"`) or passphrase
+/// (`"passphrase"`) is bound to: the organization, the seed's row and its first
+/// address. Copied into another seed's row, swapped between the two columns, or with
+/// the row moved to another organization, it does not open.
+pub fn seed_context(part: &str, org_id: Uuid, seed_id: Uuid, first_address: &Address) -> Vec<u8> {
+    seal_context(
+        &format!(
+            "wallet_seeds.{part}:{org_id}:{}",
+            hex_encode(&first_address.0)
+        ),
+        seed_id,
+    )
+}
+
+/// A seed's first account, `m/44'/60'/0'/0/0`: what names it.
+pub fn first_address(seed: &Seed) -> Result<Address> {
+    Ok(seed.derive(&hd::parse_path(&hd::evm_path(0))?)?.address())
+}
+
+/// Seal a seed for storage, bound to its record: the mnemonic, and the passphrase if
+/// it has one.
+pub fn seal_seed(
+    crypto: &CryptoEngine,
+    org_id: Uuid,
+    seed_id: Uuid,
+    seed: &Seed,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let first = first_address(seed)?;
+    let phrase = crypto.seal_bound(
+        seed.phrase().as_bytes(),
+        &seed_context("mnemonic", org_id, seed_id, &first),
+    )?;
     let passphrase = if seed.has_passphrase() {
-        Some(crypto.seal(seed.passphrase().as_bytes())?)
+        Some(crypto.seal_bound(
+            seed.passphrase().as_bytes(),
+            &seed_context("passphrase", org_id, seed_id, &first),
+        )?)
     } else {
         None
     };
     Ok((phrase, passphrase))
 }
 
-/// Open a sealed seed and check it is this one: its first account
-/// (`m/44'/60'/0'/0/0`) must be `first_address`, so a mnemonic or passphrase
-/// moved from another seed's row is refused.
+/// Open a seed's sealed mnemonic and passphrase. They must have been sealed for
+/// this organization, seed and first address, and must still derive that address
+/// (so a passphrase dropped from the row is noticed too).
 pub fn open_seed(
     crypto: &CryptoEngine,
     phrase_sealed: &[u8],
     passphrase_sealed: Option<&[u8]>,
-    first_address: &str,
+    org_id: Uuid,
+    seed_id: Uuid,
+    first: &str,
 ) -> Result<Seed> {
-    let phrase = zeroize::Zeroizing::new(String::from_utf8(crypto.open(phrase_sealed)?)?);
+    let first = Address::parse(first)?;
+    let phrase = zeroize::Zeroizing::new(String::from_utf8(crypto.open_bound(
+        phrase_sealed,
+        &seed_context("mnemonic", org_id, seed_id, &first),
+    )?)?);
     let passphrase = match passphrase_sealed {
-        Some(b) => zeroize::Zeroizing::new(String::from_utf8(crypto.open(b)?)?),
+        Some(b) => zeroize::Zeroizing::new(String::from_utf8(
+            crypto.open_bound(b, &seed_context("passphrase", org_id, seed_id, &first))?,
+        )?),
         None => zeroize::Zeroizing::new(String::new()),
     };
     let seed = Seed::import(&phrase, &passphrase)?;
-    let first = seed.derive(&hd::parse_path(&hd::evm_path(0))?)?;
-    if first.address() != Address::parse(first_address)? {
+    if first_address(&seed)? != first {
         bail!("the sealed seed does not belong to this record");
     }
     Ok(seed)

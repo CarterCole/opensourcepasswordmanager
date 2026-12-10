@@ -5,7 +5,7 @@
 
 use crate::db::EncryptResult;
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Key, Nonce,
 };
 use anyhow::{bail, Context, Result};
@@ -149,6 +149,65 @@ impl CryptoEngine {
                 anyhow::anyhow!("failed to open sealed blob — wrong key or corrupted data")
             })
     }
+
+    /// Directly encrypt a small value under the KEK (no per-value DEK), bound to
+    /// `context`, which names the record it is stored in (see [`seal_context`]).
+    /// Returns a self-contained blob `[12-byte nonce][AES-256-GCM ciphertext]`.
+    /// [`open_bound`](Self::open_bound) with any other context fails.
+    pub fn seal_bound(&self, plaintext: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        let nonce = Aes256Gcm::generate_nonce(OsRng);
+        let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.kek))
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: context,
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("seal: {e}"))?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Inverse of [`seal_bound`](Self::seal_bound).
+    pub fn open_bound(&self, blob: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        if blob.len() < 12 {
+            bail!("sealed blob too short");
+        }
+        let (nonce, ciphertext) = blob.split_at(12);
+        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.kek))
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: context,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to open sealed blob — wrong key, corrupted data, or a blob moved from another record"
+                )
+            })
+    }
+}
+
+/// Encode associated data: a domain label, then each field length-prefixed, so
+/// that no two different field lists give the same bytes.
+fn encode_aad(domain: &str, fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    for f in std::iter::once(domain.as_bytes()).chain(fields.iter().copied()) {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// The context a value sealed with [`CryptoEngine::seal_bound`] is bound to: a
+/// label for the kind of value (such as `"users.totp_secret"`) and the id of the
+/// row that holds it.
+pub fn seal_context(kind: &str, row_id: Uuid) -> Vec<u8> {
+    encode_aad("secretd/sealed/v1", &[kind.as_bytes(), row_id.as_bytes()])
 }
 
 #[cfg(test)]
@@ -160,6 +219,25 @@ mod tests {
         std::env::set_var("SECRETD_KEK_ID", "00000000-0000-0000-0000-000000000099");
         std::env::set_var("SECRETD_KEK", B64.encode([42u8; 32]));
         CryptoEngine::from_env().unwrap()
+    }
+
+    #[test]
+    fn a_bound_blob_opens_only_in_its_context() {
+        let e = test_engine();
+        let a = seal_context("wallets.key", Uuid::from_u128(1));
+        let b = seal_context("wallets.key", Uuid::from_u128(2));
+        let blob = e.seal_bound(b"k", &a).unwrap();
+        assert_eq!(e.open_bound(&blob, &a).unwrap(), b"k");
+        assert!(e.open_bound(&blob, &b).is_err());
+        assert!(e
+            .open_bound(&blob, &seal_context("other", Uuid::from_u128(1)))
+            .is_err());
+        assert!(e.open(&blob).is_err());
+        // Length prefixes: moving bytes between the label and the id changes the context.
+        assert_ne!(
+            encode_aad("d", &[b"ab", b"c"]),
+            encode_aad("d", &[b"a", b"bc"])
+        );
     }
 
     #[test]

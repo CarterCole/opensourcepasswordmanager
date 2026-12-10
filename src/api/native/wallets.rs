@@ -158,17 +158,20 @@ async fn create_wallet(
         None => EvmKey::generate(),
     };
     let address = key.address().to_string();
-    let sealed = match wallet::seal_key(&s.native.crypto, &key) {
+    // The id is chosen here so the sealed key can be bound to it.
+    let wallet_id = Uuid::new_v4();
+    let sealed = match wallet::seal_key(&s.native.crypto, org, wallet_id, &key) {
         Ok(b) => b,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     drop(key);
 
     let row = sqlx::query(&format!(
-        "INSERT INTO wallets (org_id, name, chain, address, key_sealed, kek_id, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "INSERT INTO wallets (id, org_id, name, chain, address, key_sealed, kek_id, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING {WALLET_COLS}"
     ))
+    .bind(wallet_id)
     .bind(org)
     .bind(name)
     .bind(CHAIN_EVM)
@@ -360,6 +363,8 @@ async fn export_key(
     let key = match wallet::open_key(
         &s.native.crypto,
         &row.get::<Vec<u8>, _>("key_sealed"),
+        org,
+        id,
         &address,
     ) {
         Ok(k) => k,
@@ -865,7 +870,13 @@ async fn sign_for_agent(
         return err(StatusCode::FORBIDDEN, refusal);
     };
 
-    let key = match wallet::open_key(&s.native.crypto, &g.key_sealed, &g.address) {
+    let key = match wallet::open_key(
+        &s.native.crypto,
+        &g.key_sealed,
+        g.org_id,
+        g.wallet_id,
+        &g.address,
+    ) {
         Ok(k) => k,
         Err(e) => {
             tracing::error!("wallet {wallet_id}: {e}");
