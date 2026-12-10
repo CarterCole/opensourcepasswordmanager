@@ -89,8 +89,30 @@ pub fn wallet_router(state: WalletState) -> Router {
     admin.merge(agent).merge(seeds).with_state(state)
 }
 
+/// A `{"error": ...}` response. A 5xx says only "internal error", like every other
+/// API here: the detail goes to the log (see [`crate::api::client_message`]).
 pub(super) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
+    let msg = msg.into();
+    let msg = crate::api::client_message(status, &msg);
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+/// The unique index that keeps one live wallet per address in an organization.
+pub(super) const LIVE_ADDRESS_INDEX: &str = "idx_wallets_live_address";
+
+/// The conflict message for a unique violation on `wallets`.
+pub(super) fn wallet_conflict(d: &dyn sqlx::error::DatabaseError, name: &str) -> Response {
+    if d.constraint() == Some(LIVE_ADDRESS_INDEX) {
+        err(
+            StatusCode::CONFLICT,
+            "a live wallet here already holds this address",
+        )
+    } else {
+        err(
+            StatusCode::CONFLICT,
+            format!("a wallet named {name:?} exists"),
+        )
+    }
 }
 
 pub(super) fn db_err(e: impl std::fmt::Display) -> Response {
@@ -199,9 +221,7 @@ async fn create_wallet(
             .await;
             (StatusCode::CREATED, Json(wallet_json(&r))).into_response()
         }
-        Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
-            err(StatusCode::CONFLICT, "a wallet with that name exists")
-        }
+        Err(sqlx::Error::Database(d)) if d.is_unique_violation() => wallet_conflict(&*d, name),
         Err(e) => db_err(e),
     }
 }

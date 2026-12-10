@@ -224,6 +224,10 @@ key is bound, as associated data, to its organization, wallet id and address: co
 into another wallet's row, or with the row moved to another organization, it does not
 open.
 
+An address has at most one live wallet in an organization: importing a key that a
+live wallet (or an account derived from a live seed) already holds is refused with
+409. Archive the other first.
+
 ### Seed-phrase wallets (owner or admin)
 
 A seed is a BIP-39 mnemonic (English, 12 to 24 words), generated in secretd or

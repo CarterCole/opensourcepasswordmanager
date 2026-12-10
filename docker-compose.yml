@@ -36,6 +36,9 @@ services:
       SECRETD_RP_ID: ${SECRETD_RP_ID:-}
       # Other sites allowed to call the API from a browser (none by default).
       SECRETD_CORS_ORIGINS: ${SECRETD_CORS_ORIGINS:-}
+      # Set to "reject" once every instance runs a release with record-bound
+      # encryption and has started once (see SECURITY.md).
+      SECRETD_LEGACY_CIPHERTEXT: ${SECRETD_LEGACY_CIPHERTEXT:-}
     depends_on:
       postgres:
         condition: service_healthy
