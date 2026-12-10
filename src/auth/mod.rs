@@ -1,5 +1,6 @@
 pub mod apikey;
 pub mod email;
+pub mod keyscope;
 pub mod kith;
 pub mod manager;
 pub mod oidc;
@@ -12,6 +13,7 @@ pub mod session;
 pub mod totp;
 
 pub use apikey::ApiKeyService;
+pub use keyscope::KeyScope;
 pub use manager::AuthManager;
 pub use oidc::OidcService;
 pub use passkey::PasskeyService;

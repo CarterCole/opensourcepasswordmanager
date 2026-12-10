@@ -435,6 +435,32 @@ Also: purging an Azure deleted secret needs `destroy`; the Bitwarden member list
 Azure list calls return every secret, so a rule scoped to a subfolder does not allow
 them. The shims serve the root namespace only and refuse tokens from other namespaces.
 
+### API key scopes
+
+A key can be limited beneath its role with `scopes` when it is created. Scopes only
+narrow a key; a key created without them is governed by its role alone, as every key
+made before scopes existed still is.
+
+```bash
+curl -X POST http://127.0.0.1:8200/api/v1/keys -H 'Authorization: Bearer <admin token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"ci","role":"developer","scopes":["read,list secret/app/*"]}'
+```
+
+| Scope | Effect |
+|-------|--------|
+| `"<caps> <path>"`, e.g. `"read,list secret/app/*"` | on every secrets API the key holds exactly these rules instead of its role; each must be within the role (as for `auth/token/create`) |
+| `"namespace:<path>"` | confines the key to that namespace and those below it, like a token issued there (at most one) |
+| `"wallet:<id>"` | an `owner` or `admin` key may manage only this wallet: read it, grant and revoke agents, read its signatures, archive it, and (owner) export it |
+
+A key with any scope holds only what its scopes give: without a path rule it reaches no
+secrets, without a wallet scope it manages no wallets, and it can never manage API keys,
+users, roles or seed phrases or create a wallet. Tokens and Bitwarden sessions made from
+a scoped key are held to its scopes. A scope the role does not permit, an unknown scope,
+or a wallet outside the organization is refused with 400. The key list and
+`/api/v1/auth/me` show a key's scopes; `"scoped": false` marks a key made before scopes
+were enforced, whose stored `scopes` are labels only.
+
 ## Audit log
 
 Every API writes to the `audit_logs` table: who (user, API key or token), what, on which

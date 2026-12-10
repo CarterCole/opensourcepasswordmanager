@@ -14,14 +14,16 @@ use uuid::Uuid;
 
 use crate::api::native::audit::{self, Actor, Target};
 use crate::api::native::router::NativeState;
-use crate::auth::{ApiKeyService, Claims};
+use crate::auth::{ApiKeyService, Claims, KeyScope};
 
 #[derive(Deserialize)]
 pub struct CreateKeyRequest {
     pub name: String,
     /// Built-in role name: owner | admin | developer | reader
     pub role: Option<String>,
-    /// Array of "resource:action" strings, e.g. ["secrets:read"]
+    /// Limits beneath the role (see [`crate::auth::keyscope`]): path rules such as
+    /// `"read,list secret/app/*"`, `"namespace:<path>"`, `"wallet:<id>"`.
+    /// None or empty: the role alone, as before scopes existed.
     pub scopes: Option<Vec<String>>,
     /// ISO 8601 expiry. None = never expires.
     pub expires_at: Option<DateTime<Utc>>,
@@ -92,6 +94,17 @@ pub async fn create_key(
             .into_response();
     }
 
+    // Scopes only narrow a key. Refuse any the role does not permit, so a key is
+    // never made promising access it will not have.
+    let scope = match KeyScope::parse(body.scopes.as_deref().unwrap_or_default())
+        .and_then(|sc| sc.check_against_role(body.role.as_deref()).map(|_| sc))
+    {
+        Ok(sc) => sc,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+    };
+
     let (raw, prefix, hash) = match ApiKeyService::generate() {
         Ok(t) => t,
         Err(e) => return crate::api::internal_error(e),
@@ -112,12 +125,39 @@ pub async fn create_key(
         }
     };
 
-    let scopes: Vec<String> = body.scopes.clone().unwrap_or_default();
+    // A wallet scope must name a wallet of this organization (archived ones too:
+    // their keys can still be exported).
+    if let KeyScope::Restricted { wallets, .. } = &scope {
+        if !wallets.is_empty() {
+            let found = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM wallets WHERE org_id = $1 AND id = ANY($2)",
+            )
+            .bind(org_id)
+            .bind(wallets)
+            .fetch_one(&s.pool)
+            .await;
+            match found {
+                Ok(n) if n == wallets.len() as i64 => {}
+                Ok(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(
+                            json!({"error": "a wallet scope names no wallet of this organization"}),
+                        ),
+                    )
+                        .into_response()
+                }
+                Err(e) => return crate::api::internal_error(e),
+            }
+        }
+    }
+
+    let scopes: Vec<String> = scope.to_strings();
     let scopes_json = serde_json::to_value(&scopes).unwrap();
 
     let row = sqlx::query(
-        "INSERT INTO api_keys (org_id, owner_id, owner_type, name, key_prefix, key_hash, scopes, role_id, expires_at)
-         VALUES ($1, $1, 'system', $2, $3, $4, $5, $6, $7)
+        "INSERT INTO api_keys (org_id, owner_id, owner_type, name, key_prefix, key_hash, scopes, role_id, expires_at, scoped)
+         VALUES ($1, $1, 'system', $2, $3, $4, $5, $6, $7, $8)
          RETURNING id, created_at",
     )
     .bind(org_id)
@@ -127,6 +167,7 @@ pub async fn create_key(
     .bind(&scopes_json)
     .bind(role_id)
     .bind(body.expires_at)
+    .bind(scope.is_restricted())
     .fetch_one(&s.pool)
     .await;
 
@@ -144,7 +185,7 @@ pub async fn create_key(
                     id: Some(id),
                     name: Some(&body.name),
                 },
-                json!({ "role": body.role, "expires_at": body.expires_at }),
+                json!({ "role": body.role, "scopes": scopes, "expires_at": body.expires_at }),
             )
             .await;
             (
@@ -156,6 +197,7 @@ pub async fn create_key(
                     "prefix": prefix,
                     "role": body.role,
                     "scopes": scopes,
+                    "scoped": scope.is_restricted(),
                     "expires_at": body.expires_at,
                     "created_at": created_at,
                 })),
@@ -170,8 +212,8 @@ pub async fn create_key(
 
 pub async fn list_keys(State(s): State<NativeState>) -> impl IntoResponse {
     let rows = sqlx::query(
-        "SELECT ak.id, ak.name, ak.key_prefix, ak.scopes, ak.expires_at, ak.last_used_at, ak.created_at,
-                r.name as role_name
+        "SELECT ak.id, ak.name, ak.key_prefix, ak.scopes, ak.scoped, ak.expires_at, ak.last_used_at,
+                ak.created_at, r.name as role_name
          FROM api_keys ak
          LEFT JOIN roles r ON r.id = ak.role_id
          WHERE ak.revoked_at IS NULL
@@ -193,6 +235,9 @@ pub async fn list_keys(State(s): State<NativeState>) -> impl IntoResponse {
                     "prefix": r.get::<String, _>("key_prefix"),
                     "role": r.try_get::<String, _>("role_name").ok(),
                     "scopes": scopes,
+                    // False for keys made before scopes were enforced: their
+                    // `scopes` are labels only, and the role alone governs.
+                    "scoped": r.get::<bool, _>("scoped"),
                     "expires_at": r.try_get::<Option<DateTime<Utc>>, _>("expires_at").ok().flatten(),
                     "last_used_at": r.try_get::<Option<DateTime<Utc>>, _>("last_used_at").ok().flatten(),
                     "created_at": r.get::<DateTime<Utc>, _>("created_at"),
@@ -277,7 +322,8 @@ pub async fn resolve_api_key(pool: &sqlx::PgPool, raw_key: &str) -> anyhow::Resu
     let prefix: String = raw_key.chars().take(12).collect();
 
     let rows = sqlx::query(
-        "SELECT ak.id, ak.key_hash, ak.scopes, ak.org_id, ak.expires_at, r.name as role_name
+        "SELECT ak.id, ak.key_hash, ak.scopes, ak.scoped, ak.org_id, ak.expires_at,
+                r.name as role_name
          FROM api_keys ak
          LEFT JOIN roles r ON r.id = ak.role_id
          WHERE ak.key_prefix = $1 AND ak.revoked_at IS NULL
@@ -310,11 +356,17 @@ pub async fn resolve_api_key(pool: &sqlx::PgPool, raw_key: &str) -> anyhow::Resu
                 })
                 .unwrap_or_default();
 
+            // Keys made before scopes were enforced keep their role alone.
+            let scope = if row.get::<bool, _>("scoped") {
+                KeyScope::from_stored(&scopes)
+            } else {
+                KeyScope::Unrestricted
+            };
             return Ok(ResolvedKey {
                 key_id: id,
                 org_id: row.get("org_id"),
                 role: row.try_get("role_name").ok().flatten(),
-                scopes,
+                scope,
                 expires_at: row.try_get("expires_at").ok().flatten(),
             });
         }
@@ -328,7 +380,15 @@ pub struct ResolvedKey {
     pub key_id: Uuid,
     pub org_id: Uuid,
     pub role: Option<String>,
-    pub scopes: Vec<String>,
+    /// What the key's scopes leave it ([`KeyScope::Unrestricted`]: its role).
+    pub scope: KeyScope,
     /// When the key stops working by itself; `None` = never.
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ResolvedKey {
+    /// The key's policies on the secrets APIs: its role, narrowed by its scopes.
+    pub fn policies(&self) -> Vec<String> {
+        self.scope.policies(self.role.as_deref())
+    }
 }

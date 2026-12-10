@@ -44,7 +44,9 @@ These are documented so operators can make informed decisions:
   throttle (shared by all replicas through Postgres) limits guesses against one
   login identifier; it does not stop one client spraying many accounts. Put a WAF
   or reverse proxy with per-IP limits in front for that.
-- **API key `scopes` are not enforced.** Only the key's role grants access.
+- **API keys made before scopes were enforced keep their old `scopes` as labels.**
+  Those strings never limited the key and still do not; the role alone governs it
+  (`"scoped": false` in the key list). Revoke and recreate such a key to scope it.
 - **OpenID Connect links accounts by verified email.** The first time someone signs in
   through the provider, a verified email that matches an existing user (an owner
   included) signs them in as that user, without that account's password or TOTP.
@@ -104,6 +106,12 @@ These are documented so operators can make informed decisions:
   replica could be used again on another. They now live in Postgres
   (`auth_throttle`, `users.totp_last_step`), each attempt is one atomic statement
   using the database's clock, and expired throttle rows are purged every minute.
+- **API key scopes are enforced.** `scopes` used to be stored and ignored, so a key
+  meant for one path held its whole role. Keys created now can be limited to path
+  rules, one namespace, or particular wallets, and scopes can only narrow the role
+  (checked when the key is made and again on every use; stored scopes that do not
+  parse leave the key with nothing). A scoped key can never manage keys, users or
+  seed phrases. Existing keys are unchanged (migration `0010_api_key_scopes`).
 - **Ciphertext is bound to its secret.** Someone who could write to the database
   could copy one secret's encrypted value, its nonce and its data key into another
   secret's row (or move a secret's row to another path), and the server would serve
