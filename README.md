@@ -220,6 +220,38 @@ curl -X POST $SECRETD/api/v1/wallets -H "Authorization: Bearer $ADMIN" \
 Keys are sealed under the KEK (AES-256-GCM), like TOTP seeds, and are opened only to
 sign. A sealed key moved to another wallet's row does not sign: its address must match.
 
+### Seed-phrase wallets (owner or admin)
+
+A seed is a BIP-39 mnemonic (English, 12 to 24 words), generated in secretd or
+imported, with an optional BIP-39 passphrase. Its accounts are derived with BIP-32,
+by default on the BIP-44 Ethereum path `m/44'/60'/0'/0/{index}` that MetaMask and most
+wallets use, so the same words restore the same addresses elsewhere. Each derived
+account is an ordinary wallet named `{seed} #{index}`: grant it, sign with it and audit
+it exactly as above. An agent sees only the account's address.
+
+```bash
+# Import (omit "mnemonic" to generate 24 words; "words": 12 for fewer)
+curl -X POST $SECRETD/api/v1/wallet-seeds -H "Authorization: Bearer $ADMIN" \
+  -d '{"name": "ops", "mnemonic": "word word …", "passphrase": "optional", "accounts": 3}'
+# → {"id": "…", "words": 12, "has_passphrase": true, "first_address": "0x…",
+#    "accounts": [{"id": "…", "address": "0x…", "derivation_path": "m/44'/60'/0'/0/0", …}, …]}
+```
+
+| Call | What |
+|------|------|
+| `POST /api/v1/wallet-seeds` | generate or import (`name`, `mnemonic`, `words`, `passphrase`, `accounts` 1–20) |
+| `GET /api/v1/wallet-seeds`, `GET /api/v1/wallet-seeds/{id}` | list, read, with their accounts (never the words) |
+| `POST /api/v1/wallet-seeds/{id}/accounts` | derive another account: the next index, `{"index": n}`, or any BIP-32 `{"path": "m/44'/60'/1'/0/0"}`, optional `name` |
+| `DELETE /api/v1/wallet-seeds/{id}` | archive the seed and every account from it, revoking their grants; the words are kept |
+| `POST /api/v1/wallet-seeds/{id}/export` | **owner only**: the mnemonic (and passphrase), with `{"confirm_address": "<first_address>"}` |
+
+The mnemonic is never returned when created, even when generated: an owner exports it
+(recorded as `wallet_seed.export`) to back it up. The mnemonic and passphrase are
+sealed under the KEK; a sealed seed is checked on opening against its first account
+(`m/44'/60'/0'/0/0`), so one moved from another row is refused. The same seed with the
+same passphrase can be held only once per organization at a time. A bad phrase is
+refused with the position of the unknown word or a checksum error, never the words.
+
 ### Grants
 
 A grant names one Kith identity and says exactly what it may sign:
@@ -379,6 +411,7 @@ secret or account, and when. Secret values are never recorded.
 | Sign-ins | `auth.login` (password, passkey, OpenID Connect), `auth.login_failed` (wrong second factor), `auth.identity_linked`, `user.register` |
 | Administration | `apikey.create`, `apikey.revoke`, `role.assign`, `role.remove`, `user.deactivate`, `totp.enable`, `totp.disable`, `passkey.register` |
 | Wallets | `wallet.create`, `wallet.grant`, `wallet.revoke`, `wallet.archive`, `wallet.export`, `wallet.sign_transaction`, `wallet.sign_message`, and `wallet.sign_denied` (an agent's request its grant refused) |
+| Wallet seeds | `wallet_seed.create`, `wallet_seed.derive`, `wallet_seed.export`, `wallet_seed.archive` |
 
 Refused and failed calls are not recorded, except a wallet signing request that a
 grant refused (`wallet.sign_denied`), which can be the first sign of a misbehaving agent. There is no API to read the log yet: query
@@ -401,7 +434,7 @@ the table.
 - `src/db/` — the `SecretBackend` trait and its Postgres/SQLite implementations
 - `src/api/` — the per-protocol HTTP shims and the native `/api/v1` management API
 - `src/auth/` — API keys, JWT sessions, password hashing, RBAC, Kith access tokens
-- `src/wallet/` — EVM keys and signing, and what a wallet grant allows
+- `src/wallet/` — EVM keys and signing, BIP-39/BIP-32 seed phrases, and what a wallet grant allows
 - `web/` — the React dashboard
 
 ## Development

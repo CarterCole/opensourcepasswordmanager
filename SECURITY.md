@@ -72,6 +72,11 @@ These are documented so operators can make informed decisions:
   with the KEK and the database, or control of the running server, can sign with every
   wallet. An owner can export a key (recorded as `wallet.export`). Keep amounts in
   delegated wallets to what you would accept losing to a compromised server.
+- **A seed phrase is every account it derives, now and later.** secretd holds seed
+  mnemonics sealed under the KEK, like keys; an owner can export one (recorded as
+  `wallet_seed.export`), and with it every account on every path. Exporting one derived
+  account's key (`wallet.export`) does not reveal the others, because secretd never
+  hands out extended public keys (an xpub plus one non-hardened child key would).
 - **Wallet grants limit native value, not token amounts.** A contract call can move
   ERC-20 tokens or grant an allowance without spending `value`, so the wei caps do not
   limit it. Contract calls are off by default; when you allow them, restrict `to`.
