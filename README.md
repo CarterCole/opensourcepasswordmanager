@@ -217,8 +217,10 @@ curl -X POST $SECRETD/api/v1/wallets -H "Authorization: Bearer $ADMIN" \
 | `DELETE /api/v1/wallets/{id}/grants/{grant}` | revoke, effective at once |
 | `GET /api/v1/wallets/{id}/signatures` | what was signed, by which agent and instance |
 
-Keys are sealed under the KEK (AES-256-GCM), like TOTP seeds, and are opened only to
-sign. A sealed key moved to another wallet's row does not sign: its address must match.
+Keys are sealed under the KEK (AES-256-GCM) and are opened only to sign. Each sealed
+key is bound, as associated data, to its organization, wallet id and address: copied
+into another wallet's row, or with the row moved to another organization, it does not
+open.
 
 ### Grants
 

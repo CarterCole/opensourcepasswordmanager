@@ -576,6 +576,71 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     .await;
     assert!(mine["wallets"].as_array().unwrap().is_empty());
 
+    // ── A sealed key only opens in its own wallet's record ──────────────────
+    // Copy the generated wallet's key and address over the race wallet's: the
+    // address check alone would pass, the binding to the wallet id does not.
+    let (_, victim) = call(
+        &app,
+        "POST",
+        "/api/v1/wallets",
+        Some(admin),
+        json!({"name": format!("moved-{tag}")}),
+    )
+    .await;
+    let victim_id = victim["id"].as_str().unwrap().to_string();
+    sqlx::query(
+        "UPDATE wallets SET (key_sealed, address) =
+            (SELECT key_sealed, address FROM wallets WHERE id = $1::uuid)
+         WHERE id = $2::uuid",
+    )
+    .bind(generated["id"].as_str().unwrap())
+    .bind(&victim_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (st, e) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/wallets/{victim_id}/export"),
+        Some(owner),
+        json!({"confirm_address": generated["address"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{e}");
+    assert!(e.get("private_key").is_none());
+    // Moving a wallet to another organization breaks it the same way.
+    sqlx::query("INSERT INTO organizations (name, slug) VALUES ('other', $1)")
+        .bind(format!("other-{tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let theirs: Uuid = sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(format!("other-{tag}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let key_ok = |org: Uuid, id: &str| {
+        let (pool, crypto, id) = (pool.clone(), native.crypto.clone(), id.to_string());
+        async move {
+            let (sealed, address): (Vec<u8>, String) =
+                sqlx::query_as("SELECT key_sealed, address FROM wallets WHERE id = $1::uuid")
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            opensourcepasswordmanager::wallet::open_key(
+                &crypto,
+                &sealed,
+                org,
+                Uuid::parse_str(&id).unwrap(),
+                &address,
+            )
+            .is_ok()
+        }
+    };
+    assert!(key_ok(org, &wid).await);
+    assert!(!key_ok(theirs, &wid).await);
+
     // ── Only an owner exports a key, and must name the wallet ───────────────
     let export_uri = format!("/api/v1/wallets/{wid}/export");
     let confirm = json!({"confirm_address": KEY_ADDRESS.to_lowercase()});
