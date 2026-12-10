@@ -38,6 +38,11 @@ impl Capability {
     }
 }
 
+/// The capability named `s` (`write` is `update`), or `None` for an unknown name.
+pub fn parse_capability(s: &str) -> Option<Capability> {
+    Capability::parse(s)
+}
+
 /// True if any of `policies` grants `cap` on `path`.
 pub fn allows(policies: &[String], path: &str, cap: Capability) -> bool {
     policies.iter().any(|p| policy_allows(p, path, cap))

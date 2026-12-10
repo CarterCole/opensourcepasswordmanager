@@ -274,12 +274,16 @@ pub(super) async fn fetch_roles(
 pub async fn me(
     State(_s): State<NativeState>,
     axum::Extension(claims): axum::Extension<crate::auth::Claims>,
+    scope: Option<axum::Extension<crate::auth::KeyScope>>,
 ) -> impl IntoResponse {
+    // A scoped API key's scopes, which limit what its roles allow ([] otherwise).
+    let scopes = scope.map(|s| s.0.to_strings()).unwrap_or_default();
     Json(json!({
         "user_id": claims.sub,
         "email":   claims.email,
         "org_id":  claims.org,
         "roles":   claims.roles,
+        "scopes":  scopes,
     }))
 }
 

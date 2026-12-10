@@ -29,9 +29,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::audit::{self, Actor, Target};
-use super::router::{require_admin, require_auth, NativeState};
+use super::router::{require_auth, NativeState};
 use crate::auth::kith::{AgentPrincipal, KithAgentVerifier};
-use crate::auth::Claims;
+use crate::auth::{Claims, KeyScope};
 use crate::wallet::{
     self,
     evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx, EvmKey},
@@ -68,7 +68,7 @@ pub fn wallet_router(state: WalletState) -> Router {
         )
         .route("/api/v1/wallets/:id/grants/:grant_id", delete(revoke_grant))
         .route("/api/v1/wallets/:id/signatures", get(list_signatures))
-        .layer(middleware::from_fn(require_admin))
+        .layer(middleware::from_fn(require_wallet_admin))
         .layer(middleware::from_fn_with_state(
             state.native.clone(),
             require_auth,
@@ -89,6 +89,32 @@ pub fn wallet_router(state: WalletState) -> Router {
     admin.merge(agent).merge(seeds).with_state(state)
 }
 
+/// Middleware (runs after `require_auth`): an administrator, or an API key scoped
+/// to at least one wallet. Each handler then checks the wallet it touches against
+/// the key's scopes. Keys, users and seed phrases stay behind
+/// `router::require_admin`, which refuses every scoped key.
+async fn require_wallet_admin(req: axum::extract::Request, next: middleware::Next) -> Response {
+    let wallets_in_scope = req
+        .extensions()
+        .get::<KeyScope>()
+        .is_some_and(KeyScope::may_manage_wallets);
+    if !wallets_in_scope {
+        return super::router::scoped_key_refused();
+    }
+    // Either way, the role must be admin-tier.
+    let is_admin = req
+        .extensions()
+        .get::<Claims>()
+        .is_some_and(|c| crate::auth::rbac::RbacService::is_admin(&c.roles));
+    if !is_admin {
+        return err(
+            StatusCode::FORBIDDEN,
+            "insufficient privileges: admin role required",
+        );
+    }
+    next.run(req).await
+}
+
 pub(super) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
@@ -96,6 +122,14 @@ pub(super) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 pub(super) fn db_err(e: impl std::fmt::Display) -> Response {
     tracing::error!("wallets: database error: {e}");
     err(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+}
+
+/// Refusal for a scoped API key asking about a wallet it does not name.
+fn wallet_out_of_scope() -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        "insufficient privileges: this API key's scopes do not include that wallet",
+    )
 }
 
 pub(super) fn org_of(claims: &Claims) -> Result<Uuid, Response> {
@@ -136,8 +170,13 @@ pub struct CreateWallet {
 async fn create_wallet(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Json(body): Json<CreateWallet>,
 ) -> Response {
+    // A scoped key manages only the wallets it names, so it cannot add one.
+    if scope.is_restricted() {
+        return super::router::scoped_key_refused();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,
@@ -209,6 +248,7 @@ async fn create_wallet(
 async fn list_wallets(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
 ) -> Response {
     let org = match org_of(&claims) {
         Ok(o) => o,
@@ -221,8 +261,13 @@ async fn list_wallets(
     .fetch_all(&s.native.pool)
     .await
     {
-        Ok(rows) => Json(json!({ "wallets": rows.iter().map(wallet_json).collect::<Vec<_>>() }))
-            .into_response(),
+        // A scoped key sees only the wallets it names.
+        Ok(rows) => Json(json!({ "wallets": rows
+            .iter()
+            .filter(|r| scope.allows_wallet(r.get("id")))
+            .map(wallet_json)
+            .collect::<Vec<_>>() }))
+        .into_response(),
         Err(e) => db_err(e),
     }
 }
@@ -247,8 +292,12 @@ async fn find_wallet(
 async fn get_wallet(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,
@@ -264,8 +313,12 @@ async fn get_wallet(
 async fn archive_wallet(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,
@@ -332,9 +385,13 @@ pub struct ExportRequest {
 async fn export_key(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
     Json(body): Json<ExportRequest>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     if !super::users::is_owner(&claims) {
         return err(
             StatusCode::FORBIDDEN,
@@ -429,9 +486,13 @@ const GRANT_COLS: &str =
 async fn create_grant(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
     Json(body): Json<CreateGrant>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let Some(agents) = &s.agents else {
         return err(
             StatusCode::CONFLICT,
@@ -521,8 +582,12 @@ async fn create_grant(
 async fn list_grants(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,
@@ -546,8 +611,12 @@ async fn list_grants(
 async fn revoke_grant(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path((id, grant_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,
@@ -590,8 +659,12 @@ async fn revoke_grant(
 async fn list_signatures(
     State(s): State<WalletState>,
     axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
     let org = match org_of(&claims) {
         Ok(o) => o,
         Err(r) => return r,

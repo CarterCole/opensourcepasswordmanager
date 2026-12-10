@@ -43,7 +43,9 @@ These are documented so operators can make informed decisions:
 - **Rate limiting is per-instance and in-memory.** The built-in auth throttle
   does not coordinate across replicas; for multi-instance deployments add a
   shared limiter or a WAF / reverse proxy.
-- **API key `scopes` are not enforced.** Only the key's role grants access.
+- **API keys made before scopes were enforced keep their old `scopes` as labels.**
+  Those strings never limited the key and still do not; the role alone governs it
+  (`"scoped": false` in the key list). Revoke and recreate such a key to scope it.
 - **OpenID Connect links accounts by verified email.** The first time someone signs in
   through the provider, a verified email that matches an existing user (an owner
   included) signs them in as that user, without that account's password or TOTP.
@@ -97,6 +99,12 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **API key scopes are enforced.** `scopes` used to be stored and ignored, so a key
+  meant for one path held its whole role. Keys created now can be limited to path
+  rules, one namespace, or particular wallets, and scopes can only narrow the role
+  (checked when the key is made and again on every use; stored scopes that do not
+  parse leave the key with nothing). A scoped key can never manage keys, users or
+  seed phrases. Existing keys are unchanged (migration `0010_api_key_scopes`).
 - **Ciphertext is bound to its secret.** Someone who could write to the database
   could copy one secret's encrypted value, its nonce and its data key into another
   secret's row (or move a secret's row to another path), and the server would serve
