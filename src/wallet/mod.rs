@@ -3,9 +3,8 @@
 //! - [`evm`]: secp256k1 keys, addresses, EIP-1559 transactions, EIP-191 messages.
 //! - [`policy`]: who a grant is for (a Kith agent identity) and what it may sign.
 //!
-//! A wallet's key is sealed under the KEK at rest, bound to its wallet record
-//! ([`key_context`]). It is opened only to sign, after the grant's limits have been
-//! checked, and is never returned to a delegate.
+//! A wallet's key is sealed under the KEK at rest. It is opened only to sign, after
+//! the grant's limits have been checked, and is never returned to a delegate.
 pub mod evm;
 pub mod policy;
 
