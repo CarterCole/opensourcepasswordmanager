@@ -28,6 +28,9 @@ services:
       SECRETD_KITH_ROLE_MAP: ${SECRETD_KITH_ROLE_MAP:-}
       SECRETD_KITH_ACR_VALUES: ${SECRETD_KITH_ACR_VALUES:-}
       SECRETD_KITH_AUTO_PROVISION: ${SECRETD_KITH_AUTO_PROVISION:-}
+      # Kith agents signing with delegated wallets, off unless the audience is set.
+      SECRETD_KITH_AGENT_AUDIENCE: ${SECRETD_KITH_AGENT_AUDIENCE:-}
+      SECRETD_KITH_AGENT_ISSUER: ${SECRETD_KITH_AGENT_ISSUER:-}
       # Public URL of this server: the Kith redirect URI and passkeys derive from it.
       SECRETD_RP_ORIGIN: ${SECRETD_RP_ORIGIN:-}
       SECRETD_RP_ID: ${SECRETD_RP_ID:-}

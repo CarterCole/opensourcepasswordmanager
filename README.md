@@ -30,6 +30,9 @@ you control.
   **Sign in with [Kith](https://github.com/CarterCole/kith)** (OpenID Connect);
   role-based access for admin actions and **[per-path token policies](#access-policies)**
   on every secrets API. The web UI uses an httpOnly, `SameSite=Strict` session cookie.
+- **[Crypto wallets for agents](#crypto-wallets-delegated-to-kith-agents)** — EVM
+  wallets whose keys stay sealed in secretd, which signs for a Kith agent identity
+  within the limits of a revocable grant. The agent never gets the key.
 - **Web UI** — a small React dashboard for browsing and editing secrets.
 
 ## Quick start (no Docker)
@@ -175,6 +178,120 @@ The mapped roles are enforced as described under [Access policies](#access-polic
 The hub has already checked the passkey, so secretd does not ask for TOTP after it. Issuers
 and endpoints must be `https` (plain `http` only on loopback, for local testing).
 
+## Crypto wallets delegated to Kith agents
+
+secretd can hold EVM wallets (Ethereum, Base, any EVM chain) and sign with them for an
+AI agent or other non-human identity from your [Kith](https://github.com/CarterCole/kith)
+hub. The agent proves who it is with a Kith access token and asks secretd to sign; it
+**never receives the private key**. What it may sign is set by a grant you can revoke
+at any time.
+
+Needs the native API (PostgreSQL). Turn it on by naming the audience the agents' tokens
+are minted for:
+
+```bash
+export SECRETD_KITH_AGENT_AUDIENCE="api://secretd"
+# the hub that signs them; defaults to SECRETD_KITH_ISSUER
+# export SECRETD_KITH_AGENT_ISSUER="https://id.example.com"
+```
+
+secretd checks each token as a Kith resource server (Kith spec §3.5, and its
+conformance vectors are part of the test suite): `typ: at+jwt`, EdDSA, a `kid` from the
+hub's JWKS, `iss`, a single `aud`, times with 60 s of leeway, and a well-formed `inst`.
+
+### Wallets (owner or admin)
+
+```bash
+# Generate a key in secretd (or import one with "private_key": "0x…")
+curl -X POST $SECRETD/api/v1/wallets -H "Authorization: Bearer $ADMIN" \
+  -d '{"name": "trading"}'
+# → {"id": "…", "chain": "evm", "address": "0x…"}   (never the key)
+```
+
+| Call | What |
+|------|------|
+| `POST /api/v1/wallets` | create (`name`, optional `private_key` to import) |
+| `GET /api/v1/wallets`, `GET /api/v1/wallets/{id}` | list, read (addresses only) |
+| `DELETE /api/v1/wallets/{id}` | archive: no more signing, every grant revoked; the key is kept |
+| `POST /api/v1/wallets/{id}/export` | **owner only**: the private key, with `{"confirm_address": "0x…"}` |
+| `POST /api/v1/wallets/{id}/grants` | delegate it (below) |
+| `GET /api/v1/wallets/{id}/grants` | grants, live and revoked |
+| `DELETE /api/v1/wallets/{id}/grants/{grant}` | revoke, effective at once |
+| `GET /api/v1/wallets/{id}/signatures` | what was signed, by which agent and instance |
+
+Keys are sealed under the KEK (AES-256-GCM) and are opened only to sign. Each sealed
+key is bound, as associated data, to its organization, wallet id and address: copied
+into another wallet's row, or with the row moved to another organization, it does not
+open.
+
+### Grants
+
+A grant names one Kith identity and says exactly what it may sign:
+
+```bash
+curl -X POST $SECRETD/api/v1/wallets/$WALLET/grants -H "Authorization: Bearer $ADMIN" -d '{
+  "delegate": { "subject": "did:kith:…", "device": "dev_…", "instance": "worker-*" },
+  "limits": {
+    "chain_ids": [8453],
+    "to": ["0x…", "0x…"],
+    "max_per_tx_wei": "50000000000000000",
+    "max_per_day_wei": "200000000000000000",
+    "allow_contract_calls": false,
+    "allow_message_signing": false
+  },
+  "expires_at": "2027-01-31T00:00:00Z",
+  "note": "research agent"
+}'
+```
+
+`subject` is the identity's DID (the token's `sub`). `device` (the token's `dev`) and
+`instance` (its `inst`: one label, or a prefix ending in `*`) are optional and narrow
+the grant to one agent device or some of its instances. `to` is a list of recipients,
+or `"*"` for any. `chain_ids`, `to` and `max_per_tx_wei` must be given; unknown fields
+are refused.
+
+- By default only an **agent** sign-in matches (the token's `amr` has `agent`: an agent
+  device, `kith device add --kind agent`, or an instance it certified with
+  `kith agent certify`). Set `"require_agent": false` to allow any sign-in of that
+  identity.
+- A token in which someone acts for the identity (an `act` claim, a Kith delegated
+  login) never matches: the grant itself is the delegation.
+- A transaction's cost is `value + gas_limit × max_fee_per_gas`, the most it can take
+  from the wallet. It must fit `max_per_tx_wei`, and with what the grant signed in the
+  last 24 hours, `max_per_day_wei`. Concurrent requests cannot overspend it.
+- **Contract calls** (`data`) are off unless allowed. A token transfer or approval is a
+  contract call whose amount is not in `value`, so the caps do not limit it: allow
+  contract calls only together with a `to` list of contracts you trust.
+- **Message signing** (EIP-191 `personal_sign`) is off unless allowed, because a signed
+  message can authorize things off-chain. Typed data (EIP-712) is not offered.
+- Contract creation is never allowed.
+
+### What an agent calls
+
+With `Authorization: Bearer <Kith access token for SECRETD_KITH_AGENT_AUDIENCE>`, for
+example from `kith agent login --key child.key --grant "$GRANT" --hub …` (a token
+minted for that audience):
+
+| Call | What |
+|------|------|
+| `GET /api/v1/agent/wallets` | the wallets granted to it, with each grant's limits |
+| `POST /api/v1/agent/wallets/{id}/transactions` | sign an EIP-1559 transaction |
+| `POST /api/v1/agent/wallets/{id}/messages` | sign `{"message": "…"}` or `{"message_hex": "0x…"}` |
+
+```text
+POST /api/v1/agent/wallets/{id}/transactions
+{ "chain_id": 8453, "nonce": 12, "to": "0x…", "value": "1000000000000000",
+  "gas_limit": 21000, "max_fee_per_gas": "1000000000", "max_priority_fee_per_gas": "1000000",
+  "data": "0x" }
+→ { "raw_transaction": "0x02…", "hash": "0x…", "from": "0x…", "cost_wei": "…", "grant_id": "…" }
+```
+
+Amounts are decimal strings, `0x` hex strings or JSON integers. secretd signs but does
+not broadcast: the agent sends `raw_transaction` with `eth_sendRawTransaction`, so it
+picks the nonce and fees itself (within the grant). A wallet that is not granted to the
+caller answers 404, whether or not it exists; a request outside the grant answers 403
+with the reason.
+
 ### Example: use it as Vault
 
 ```bash
@@ -265,8 +382,10 @@ secret or account, and when. Secret values are never recorded.
 | Tokens and namespaces | `token.create`, `namespace.create`, `namespace.delete` |
 | Sign-ins | `auth.login` (password, passkey, OpenID Connect), `auth.login_failed` (wrong second factor), `auth.identity_linked`, `user.register` |
 | Administration | `apikey.create`, `apikey.revoke`, `role.assign`, `role.remove`, `user.deactivate`, `totp.enable`, `totp.disable`, `passkey.register` |
+| Wallets | `wallet.create`, `wallet.grant`, `wallet.revoke`, `wallet.archive`, `wallet.export`, `wallet.sign_transaction`, `wallet.sign_message`, and `wallet.sign_denied` (an agent's request its grant refused) |
 
-Refused and failed calls are not recorded. There is no API to read the log yet: query
+Refused and failed calls are not recorded, except a wallet signing request that a
+grant refused (`wallet.sign_denied`), which can be the first sign of a misbehaving agent. There is no API to read the log yet: query
 the table.
 
 ## Architecture
@@ -285,7 +404,8 @@ the table.
 - `src/core/` — crypto engine and the storage-agnostic secret store
 - `src/db/` — the `SecretBackend` trait and its Postgres/SQLite implementations
 - `src/api/` — the per-protocol HTTP shims and the native `/api/v1` management API
-- `src/auth/` — API keys, JWT sessions, password hashing, RBAC
+- `src/auth/` — API keys, JWT sessions, password hashing, RBAC, Kith access tokens
+- `src/wallet/` — EVM keys and signing, and what a wallet grant allows
 - `web/` — the React dashboard
 
 ## Development

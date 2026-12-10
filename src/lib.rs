@@ -6,3 +6,4 @@ pub mod core;
 pub mod db;
 pub mod sync;
 pub mod ui;
+pub mod wallet;

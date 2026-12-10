@@ -258,7 +258,7 @@ fn form_encode(s: &str) -> String {
 
 /// Issuers and endpoints must be https; plain http is allowed only for loopback
 /// (local development against `kith hub serve`).
-fn require_secure_url(what: &str, u: &str) -> Result<()> {
+pub(crate) fn require_secure_url(what: &str, u: &str) -> Result<()> {
     let url = url::Url::parse(u).with_context(|| format!("{what} is not a URL: {u:?}"))?;
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         bail!("{what} must not contain credentials or a fragment");
