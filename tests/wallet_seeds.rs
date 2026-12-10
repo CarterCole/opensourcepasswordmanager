@@ -266,6 +266,43 @@ async fn seed_phrase_wallets() {
             .await
             .unwrap();
     assert!(!sealed.windows(4).any(|w| w == b"junk"));
+    // Bound to its record: it opens for this seed and organization only, and
+    // each derived account's key is bound to its own wallet row.
+    let crypto = CryptoEngine::from_env().unwrap();
+    let seed_uuid = Uuid::parse_str(&sid).unwrap();
+    let open = |org: Uuid, id: Uuid| {
+        opensourcepasswordmanager::wallet::open_seed(&crypto, &sealed, None, org, id, ACCOUNTS[0])
+            .is_ok()
+    };
+    assert!(open(org, seed_uuid));
+    assert!(!open(org, Uuid::new_v4()));
+    assert!(!open(Uuid::new_v4(), seed_uuid));
+    for a in accts {
+        let wid = Uuid::parse_str(a["id"].as_str().unwrap()).unwrap();
+        let key_sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT key_sealed FROM wallets WHERE id = $1")
+                .bind(wid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let address = a["address"].as_str().unwrap();
+        assert!(opensourcepasswordmanager::wallet::open_key(
+            &crypto,
+            &key_sealed,
+            org,
+            wid,
+            address
+        )
+        .is_ok());
+        assert!(opensourcepasswordmanager::wallet::open_key(
+            &crypto,
+            &key_sealed,
+            org,
+            Uuid::new_v4(),
+            address
+        )
+        .is_err());
+    }
 
     // The same seed twice is refused; with a passphrase it is another wallet.
     let (st, _) = call(

@@ -164,6 +164,8 @@ async fn create_seed(
     let passphrase = zeroize::Zeroizing::new(body.passphrase.unwrap_or_default());
     let words = body.words.unwrap_or(hd::DEFAULT_WORDS);
 
+    // Ids are chosen here so each sealed blob can be bound to its row.
+    let seed_id = Uuid::new_v4();
     let crypto = s.native.crypto.clone();
     let made = blocking(move || {
         let seed = match &mnemonic {
@@ -174,15 +176,17 @@ async fn create_seed(
             .map(|i| hd::parse_path(&hd::evm_path(i)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let keys = seed.derive_many(&paths)?;
-        let (phrase_sealed, pass_sealed) = wallet::seal_seed(&crypto, &seed)?;
+        let (phrase_sealed, pass_sealed) = wallet::seal_seed(&crypto, org, seed_id, &seed)?;
         let accounts = paths
             .iter()
             .zip(&keys)
             .map(|(p, k)| {
+                let wallet_id = Uuid::new_v4();
                 Ok((
+                    wallet_id,
                     p.to_string(),
                     k.address().to_string(),
-                    wallet::seal_key(&crypto, k)?,
+                    wallet::seal_key(&crypto, org, wallet_id, k)?,
                 ))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -201,7 +205,7 @@ async fn create_seed(
         Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         Err(r) => return r,
     };
-    let first_address = accounts[0].1.clone();
+    let first_address = accounts[0].2.clone();
 
     let mut tx = match s.native.pool.begin().await {
         Ok(t) => t,
@@ -209,11 +213,12 @@ async fn create_seed(
     };
     let created_by = Uuid::parse_str(&claims.sub).ok();
     let row = sqlx::query(&format!(
-        "INSERT INTO wallet_seeds (org_id, name, words, mnemonic_sealed, passphrase_sealed,
+        "INSERT INTO wallet_seeds (id, org_id, name, words, mnemonic_sealed, passphrase_sealed,
                                    kek_id, first_address, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {SEED_COLS}"
     ))
+    .bind(seed_id)
     .bind(org)
     .bind(&name)
     .bind(word_count as i16)
@@ -238,16 +243,16 @@ async fn create_seed(
         }
         Err(e) => return db_err(e),
     };
-    let seed_id: Uuid = row.get("id");
     let mut wallets = vec![];
-    for (i, (path, address, sealed)) in accounts.iter().enumerate() {
+    for (i, (wallet_id, path, address, sealed)) in accounts.iter().enumerate() {
         let wname = format!("{name} #{i}");
         let w = sqlx::query(&format!(
-            "INSERT INTO wallets (org_id, name, chain, address, key_sealed, kek_id, created_by,
-                                  seed_id, derivation_path)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "INSERT INTO wallets (id, org_id, name, chain, address, key_sealed, kek_id,
+                                  created_by, seed_id, derivation_path)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING {WALLET_COLS}"
         ))
+        .bind(wallet_id)
         .bind(org)
         .bind(&wname)
         .bind(CHAIN_EVM)
@@ -288,7 +293,7 @@ async fn create_seed(
             "words": word_count,
             "has_passphrase": has_passphrase,
             "first_address": first_address,
-            "accounts": accounts.iter().map(|(p, a, _)| json!({"path": p, "address": a}))
+            "accounts": accounts.iter().map(|(_, p, a, _)| json!({"path": p, "address": a}))
                 .collect::<Vec<_>>(),
         }),
     )
@@ -369,13 +374,15 @@ async fn get_seed(
 }
 
 /// Unseal a seed row, checking it against its first address.
-fn open_row(s: &WalletState, row: &sqlx::postgres::PgRow) -> Result<Seed, Response> {
+fn open_row(s: &WalletState, org: Uuid, row: &sqlx::postgres::PgRow) -> Result<Seed, Response> {
     let id: Uuid = row.get("id");
     wallet::open_seed(
         &s.native.crypto,
         &row.get::<Vec<u8>, _>("mnemonic_sealed"),
         row.get::<Option<Vec<u8>>, _>("passphrase_sealed")
             .as_deref(),
+        org,
+        id,
         &row.get::<String, _>("first_address"),
     )
     .map_err(|e| {
@@ -492,14 +499,18 @@ async fn derive_account(
         },
     };
 
-    let seed = match open_row(&s, &row) {
+    let seed = match open_row(&s, org, &row) {
         Ok(seed) => seed,
         Err(r) => return r,
     };
+    let wallet_id = Uuid::new_v4();
     let crypto = s.native.crypto.clone();
     let derived = blocking(move || {
         let key = seed.derive(&path)?;
-        Ok((key.address().to_string(), wallet::seal_key(&crypto, &key)?))
+        Ok((
+            key.address().to_string(),
+            wallet::seal_key(&crypto, org, wallet_id, &key)?,
+        ))
     })
     .await;
     let (address, sealed) = match derived {
@@ -509,11 +520,12 @@ async fn derive_account(
     };
 
     let w = sqlx::query(&format!(
-        "INSERT INTO wallets (org_id, name, chain, address, key_sealed, kek_id, created_by,
-                              seed_id, derivation_path)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO wallets (id, org_id, name, chain, address, key_sealed, kek_id,
+                              created_by, seed_id, derivation_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING {WALLET_COLS}"
     ))
+    .bind(wallet_id)
     .bind(org)
     .bind(&wname)
     .bind(CHAIN_EVM)
@@ -595,7 +607,7 @@ async fn export_seed(
             "confirm_address must be this seed's first address",
         );
     }
-    let seed = match open_row(&s, &row) {
+    let seed = match open_row(&s, org, &row) {
         Ok(seed) => seed,
         Err(r) => return r,
     };

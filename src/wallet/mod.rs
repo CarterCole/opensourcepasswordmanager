@@ -68,34 +68,74 @@ pub fn open_key(
     Ok(key)
 }
 
-/// Seal a seed for storage: the mnemonic, and the passphrase if it has one.
-pub fn seal_seed(crypto: &CryptoEngine, seed: &Seed) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let phrase = crypto.seal(seed.phrase().as_bytes())?;
+/// Associated data for one sealed part of a seed (`mnemonic` or `passphrase`):
+/// the organization, the seed row and the seed's first account address, so a
+/// sealed mnemonic or passphrase copied into another seed's row, or another
+/// organization's, fails to open.
+pub fn seed_context(part: &str, org_id: Uuid, seed_id: Uuid, first_address: &Address) -> Vec<u8> {
+    seal_context(
+        &format!(
+            "wallet_seeds.{part}:{org_id}:{}",
+            hex_encode(&first_address.0)
+        ),
+        seed_id,
+    )
+}
+
+/// The seed's first account (`m/44'/60'/0'/0/0`), which names it.
+pub fn seed_first_address(seed: &Seed) -> Result<Address> {
+    Ok(seed.derive(&hd::parse_path(&hd::evm_path(0))?)?.address())
+}
+
+/// Seal a seed for storage, bound to its record: the mnemonic, and the
+/// passphrase if it has one.
+pub fn seal_seed(
+    crypto: &CryptoEngine,
+    org_id: Uuid,
+    seed_id: Uuid,
+    seed: &Seed,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let first = seed_first_address(seed)?;
+    let phrase = crypto.seal_bound(
+        seed.phrase().as_bytes(),
+        &seed_context("mnemonic", org_id, seed_id, &first),
+    )?;
     let passphrase = if seed.has_passphrase() {
-        Some(crypto.seal(seed.passphrase().as_bytes())?)
+        Some(crypto.seal_bound(
+            seed.passphrase().as_bytes(),
+            &seed_context("passphrase", org_id, seed_id, &first),
+        )?)
     } else {
         None
     };
     Ok((phrase, passphrase))
 }
 
-/// Open a sealed seed and check it is this one: its first account
-/// (`m/44'/60'/0'/0/0`) must be `first_address`, so a mnemonic or passphrase
-/// moved from another seed's row is refused.
+/// Open a sealed seed. It must have been sealed for this organization and seed
+/// row, and its first account (`m/44'/60'/0'/0/0`) must still be
+/// `first_address`.
 pub fn open_seed(
     crypto: &CryptoEngine,
     phrase_sealed: &[u8],
     passphrase_sealed: Option<&[u8]>,
+    org_id: Uuid,
+    seed_id: Uuid,
     first_address: &str,
 ) -> Result<Seed> {
-    let phrase = zeroize::Zeroizing::new(String::from_utf8(crypto.open(phrase_sealed)?)?);
+    let first_address = Address::parse(first_address)?;
+    let phrase = zeroize::Zeroizing::new(String::from_utf8(crypto.open_bound(
+        phrase_sealed,
+        &seed_context("mnemonic", org_id, seed_id, &first_address),
+    )?)?);
     let passphrase = match passphrase_sealed {
-        Some(b) => zeroize::Zeroizing::new(String::from_utf8(crypto.open(b)?)?),
+        Some(b) => zeroize::Zeroizing::new(String::from_utf8(crypto.open_bound(
+            b,
+            &seed_context("passphrase", org_id, seed_id, &first_address),
+        )?)?),
         None => zeroize::Zeroizing::new(String::new()),
     };
     let seed = Seed::import(&phrase, &passphrase)?;
-    let first = seed.derive(&hd::parse_path(&hd::evm_path(0))?)?;
-    if first.address() != Address::parse(first_address)? {
+    if seed_first_address(&seed)? != first_address {
         bail!("the sealed seed does not belong to this record");
     }
     Ok(seed)
