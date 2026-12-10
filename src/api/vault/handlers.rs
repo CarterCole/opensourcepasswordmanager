@@ -491,6 +491,11 @@ pub async fn kv_write(
     };
 
     let (folder, name) = split_kv_path(&secret_path);
+    // `/secret/data//` has no name left once empty segments are dropped; storing it
+    // would make a secret that no listing can show and no other path can reach.
+    if name.is_empty() {
+        return VaultError::bad_request("missing secret path");
+    }
     let plaintext = match serde_json::to_vec(&req.data) {
         Ok(b) => b,
         Err(e) => return VaultError::bad_request(e.to_string()),

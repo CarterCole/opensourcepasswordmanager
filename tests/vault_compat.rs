@@ -47,6 +47,16 @@ async fn write_then_read() {
     assert_eq!(body["data"]["data"]["db_pass"], "hunter2");
 }
 
+#[tokio::test]
+async fn write_without_a_name_is_refused() {
+    let app = app();
+    for uri in ["/secret/data//", "/secret/data///"] {
+        let req = common::json_req("POST", uri, json!({ "data": { "v": "1" } }));
+        let (status, body) = common::call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+}
+
 // ── response envelope shape ───────────────────────────────────────────────────
 
 #[tokio::test]

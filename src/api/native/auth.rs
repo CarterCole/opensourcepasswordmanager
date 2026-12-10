@@ -69,13 +69,7 @@ pub async fn login(
             // Auto-provision: insert or upsert the user
             match upsert_user(&s.pool, &user).await {
                 Ok(id) => id,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": e.to_string()})),
-                    )
-                        .into_response()
-                }
+                Err(e) => return crate::api::internal_error(e),
             }
         }
     };
@@ -116,7 +110,7 @@ pub async fn login(
                 .into_response();
         }
         TotpOutcome::Error(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+            return crate::api::internal_error(e);
         }
     }
 
@@ -144,11 +138,7 @@ pub async fn login(
             .await;
             Json(json!({ "token": t, "token_type": "Bearer" })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -200,7 +190,7 @@ async fn enforce_totp(
         .and_then(|b| s.crypto.open(&b).ok())
         .and_then(|b| String::from_utf8(b).ok());
     if let Some(secret) = secret {
-        if crate::auth::TotpService::verify(&secret, &code, email) {
+        if crate::auth::TotpService::verify_once(user_id, &secret, &code, email) {
             return TotpOutcome::Ok;
         }
     }
@@ -326,13 +316,7 @@ pub async fn register(
 
     let hash = match crate::auth::apikey::ApiKeyService::hash(&body.password) {
         Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
 
     // Use the first org as default

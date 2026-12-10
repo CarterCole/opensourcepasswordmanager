@@ -94,13 +94,7 @@ pub async fn create_key(
 
     let (raw, prefix, hash) = match ApiKeyService::generate() {
         Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
 
     // Use first org for now; multi-org comes with full RBAC
@@ -168,11 +162,7 @@ pub async fn create_key(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -210,11 +200,7 @@ pub async fn list_keys(State(s): State<NativeState>) -> impl IntoResponse {
             }).collect();
             Json(json!({ "keys": keys })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -244,13 +230,7 @@ pub async fn revoke_key(
                 )
                     .into_response()
             }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
-            }
+            Err(e) => return crate::api::internal_error(e),
         }
     }
 
@@ -282,11 +262,7 @@ pub async fn revoke_key(
             Json(json!({"error": "key not found"})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 

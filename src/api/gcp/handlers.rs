@@ -16,6 +16,7 @@ use crate::auth::policy::Capability;
 
 fn gcp_error(code: u16, message: &str, status: &str) -> Response {
     let http_status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let message = crate::api::client_message(http_status, message);
     (
         http_status,
         Json(json!({ "error": { "code": code, "message": message, "status": status } })),

@@ -18,12 +18,8 @@ fn forbidden(msg: &str) -> axum::response::Response {
     (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
 }
 
-fn internal(e: impl ToString) -> axum::response::Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": e.to_string()})),
-    )
-        .into_response()
+fn internal(e: impl std::fmt::Display) -> axum::response::Response {
+    crate::api::internal_error(e)
 }
 
 /// True if the caller is an owner. Only an owner may hand out, take away or switch
@@ -76,11 +72,7 @@ pub async fn list_users(State(s): State<NativeState>) -> impl IntoResponse {
             })).collect();
             Json(json!({ "users": users })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -123,11 +115,7 @@ pub async fn deactivate_user(
             Json(json!({"error": "user not found"})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -153,13 +141,7 @@ pub async fn assign_role(
             )
                 .into_response()
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
 
     // Scope to the first org for now

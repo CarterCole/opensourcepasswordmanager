@@ -27,7 +27,9 @@ fn disabled() -> axum::response::Response {
 }
 
 fn err(status: StatusCode, msg: impl ToString) -> axum::response::Response {
-    (status, Json(json!({"error": msg.to_string()}))).into_response()
+    let msg = msg.to_string();
+    let msg = crate::api::client_message(status, &msg);
+    (status, Json(json!({"error": msg}))).into_response()
 }
 
 // ── registration (authenticated) ──────────────────────────────────────────────

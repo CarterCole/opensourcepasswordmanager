@@ -152,6 +152,21 @@ async fn admins_may_delegate_anything() {
     }
 }
 
+/// The native API reads a token's policies as its roles, and only an owner may act on
+/// owners there. An admin must not be able to mint an `owner` token, directly or
+/// through a root-equivalent child of its own.
+#[tokio::test]
+async fn only_an_owner_can_create_an_owner_token() {
+    let (state, app) = setup();
+    granted(&app, &state, &["owner"], &["owner"]).await;
+    for parent in ["admin", "root", "sudo"] {
+        refused(&app, &state, &[parent], &["owner"]).await;
+    }
+    let root_child = granted(&app, &state, &["admin"], &["root"]).await;
+    let (status, body) = create(&app, &root_child, &["owner"]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
 #[tokio::test]
 async fn a_request_naming_no_policies_never_yields_a_useless_token() {
     let (state, app) = setup();

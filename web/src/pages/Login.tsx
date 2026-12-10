@@ -9,6 +9,7 @@ const OIDC_ERRORS: Record<string, string> = {
   not_member: 'Your account does not have a role that grants access here.',
   weak_login: 'That sign-in was not strong enough for this server. Sign in again with a passkey or a second factor.',
   no_account: 'No account here matches that identity. Ask an administrator to invite you.',
+  ambiguous_account: 'More than one account here uses that email address. Ask an administrator to sort it out.',
   unverified_email: 'Your provider has not verified your email address, so it cannot be matched to an account.',
   expired: 'That sign-in expired or was started in another browser. Try again.',
   unavailable: 'The sign-in provider is unreachable. Try again shortly.',

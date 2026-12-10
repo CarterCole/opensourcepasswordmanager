@@ -212,3 +212,31 @@ async fn head_is_gated_like_get() {
     let reader = session(&state, "reader");
     expect(&app, &reader, "HEAD", DATA, StatusCode::OK).await;
 }
+
+// ── listing is not reading ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn list_only_tokens_cannot_read_metadata() {
+    // The gate must see `list=true` exactly as the handler does: anything else is a
+    // metadata read, which needs `read`.
+    let (state, app) = setup();
+    expect(&app, ROOT, "POST", DATA, StatusCode::OK).await;
+    let lister = session(&state, "list secret/*");
+    expect(
+        &app,
+        &lister,
+        "GET",
+        "/secret/metadata/app?list=true",
+        StatusCode::OK,
+    )
+    .await;
+    for query in [
+        "?xlist=true",
+        "?list=truex",
+        "?a=list=true",
+        "?list=false&b=list=true",
+    ] {
+        let uri = format!("{META}{query}");
+        expect(&app, &lister, "GET", &uri, StatusCode::FORBIDDEN).await;
+    }
+}

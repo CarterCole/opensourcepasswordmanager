@@ -125,7 +125,7 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
     }
     // Dev root token — full access.
     if let Some(ref root) = state.dev_root_token {
-        if token == root {
+        if crate::auth::constant_time_eq(token.as_bytes(), root.as_bytes()) {
             return Some(VaultClaims {
                 token: token.to_string(),
                 org_id: state.default_org_id,
@@ -298,11 +298,11 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
         m => m.to_string(),
     };
     let path = req.uri().path().to_string();
-    let is_list = req
-        .uri()
-        .query()
-        .map(|q| q.contains("list=true"))
-        .unwrap_or(false);
+    // Read `list` exactly as the handler's query parser does: a substring test took
+    // `?xlist=true` for a listing, which the handler then served as a metadata read.
+    let is_list = req.uri().query().is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "list" && v == "true")
+    });
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     if segs.starts_with(&["sys", "namespaces"]) {

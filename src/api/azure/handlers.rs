@@ -18,6 +18,7 @@ fn azure_error(code: &str, message: &str) -> Response {
         "BadParameter" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    let message = crate::api::client_message(status, message);
     (
         status,
         Json(json!({ "error": { "code": code, "message": message } })),

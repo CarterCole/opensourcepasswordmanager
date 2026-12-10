@@ -458,6 +458,24 @@ async fn sign_in_with_kith() {
     );
     assert_eq!(user_count(&open, &yan).await, 0);
 
+    // 6b. An account stored with capitals is still found (no second account is made
+    // for it), and two accounts that differ only in case are both left alone.
+    let cat = format!("Cat-{tag}@Example.com");
+    let cat_id = add_user(&open, &cat, true).await;
+    let (cb, cookie) = begin(&open, &idp, &format!("did:kith:cat{tag}"), Some(&cat), true).await;
+    let r = get_req(&open, &cb, Some(&cookie)).await;
+    assert_eq!(r.location, "/ui/login?oidc=ok");
+    assert_eq!(session_of(&open, &r).sub, cat_id.to_string());
+    assert_eq!(user_count(&open, &cat.to_lowercase()).await, 0);
+    let dee = format!("dee-{tag}@example.com");
+    add_user(&open, &dee, true).await;
+    add_user(&open, &dee.to_uppercase(), true).await;
+    let (cb, cookie) = begin(&open, &idp, &format!("did:kith:dee{tag}"), Some(&dee), true).await;
+    assert_eq!(
+        get_req(&open, &cb, Some(&cookie)).await.location,
+        "/ui/login?oidc_error=ambiguous_account"
+    );
+
     // 7. Login CSRF: the callback must come from the browser that started the flow.
     let (cb, _cookie) = begin(&app, &idp, &sub, Some(&ada), true).await;
     assert_eq!(
