@@ -531,6 +531,30 @@ async fn seed_phrase_wallets() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // ── Sealed words are bound to their row ─────────────────────────────────
+    // The development seed's sealed words copied over the generated seed's: they
+    // would derive another first address, but they do not even open there.
+    sqlx::query(
+        "UPDATE wallet_seeds SET mnemonic_sealed =
+            (SELECT mnemonic_sealed FROM wallet_seeds WHERE id = $1::uuid)
+         WHERE id = $2::uuid",
+    )
+    .bind(&sid)
+    .bind(gen["id"].as_str().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (st, moved) = call(
+        &app,
+        "POST",
+        &format!("{seeds}/{}/export", gen["id"].as_str().unwrap()),
+        Some(owner),
+        json!({"confirm_address": gen["first_address"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!moved.to_string().contains("junk"));
+
     // ── Archive: every derived account stops signing; export still works ───
     let (st, _) = call(
         &app,
