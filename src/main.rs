@@ -86,6 +86,11 @@ async fn main() -> Result<()> {
             core::rebind::run_postgres(&pool, &crypto)
                 .await
                 .context("re-encrypting legacy secrets")?;
+            // Advisory: a failure here (say, a duplicate created mid-rebuild) leaves
+            // the old index in place and is retried at the next start.
+            if let Err(e) = auth::email::enforce_unique_emails(&pool).await {
+                tracing::warn!("could not check email addresses are unique: {e}");
+            }
             let c1 = crypto.clone();
             let c2 = crypto.clone();
             let b: Arc<dyn db::SecretBackend> = Arc::new(db::postgres::PostgresBackend::new(

@@ -28,13 +28,19 @@ pub async fn login(
     State(s): State<NativeState>,
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    // Throttle online guessing, keyed by provider + login identifier.
+    // Throttle online guessing, keyed by provider + login identifier. Addresses match
+    // accounts without regard to case, so the key ignores case too: otherwise each
+    // spelling of one address would get a budget of its own.
     let identifier = body
         .credentials
         .get("email")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let rl_key = format!("login:{}:{}", body.provider, identifier);
+    let rl_key = format!(
+        "login:{}:{}",
+        body.provider,
+        crate::auth::email::throttle_key(identifier)
+    );
     if let Err(r) = super::ratelimit::gate(&s.pool, &rl_key).await {
         return r;
     }
@@ -313,7 +319,7 @@ pub async fn register(
     }
 
     // Throttle registration attempts by email to limit abuse of the endpoint.
-    let rl_key = format!("register:{}", body.email);
+    let rl_key = format!("register:{}", crate::auth::email::throttle_key(&body.email));
     if let Err(r) = super::ratelimit::gate(&s.pool, &rl_key).await {
         return r;
     }
