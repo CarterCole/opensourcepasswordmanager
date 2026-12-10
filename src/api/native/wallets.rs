@@ -85,23 +85,24 @@ pub fn wallet_router(state: WalletState) -> Router {
             post(agent_sign_message),
         );
 
-    admin.merge(agent).with_state(state)
+    let seeds = super::wallet_seeds::seed_router(&state);
+    admin.merge(agent).merge(seeds).with_state(state)
 }
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(super) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-fn db_err(e: impl std::fmt::Display) -> Response {
+pub(super) fn db_err(e: impl std::fmt::Display) -> Response {
     tracing::error!("wallets: database error: {e}");
     err(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
 
-fn org_of(claims: &Claims) -> Result<Uuid, Response> {
+pub(super) fn org_of(claims: &Claims) -> Result<Uuid, Response> {
     Uuid::parse_str(&claims.org).map_err(|_| err(StatusCode::FORBIDDEN, "no organization"))
 }
 
-fn wallet_json(r: &sqlx::postgres::PgRow) -> Value {
+pub(super) fn wallet_json(r: &sqlx::postgres::PgRow) -> Value {
     json!({
         "id": r.get::<Uuid, _>("id"),
         "name": r.get::<String, _>("name"),
@@ -109,10 +110,14 @@ fn wallet_json(r: &sqlx::postgres::PgRow) -> Value {
         "address": r.get::<String, _>("address"),
         "created_at": r.get::<DateTime<Utc>, _>("created_at"),
         "archived_at": r.get::<Option<DateTime<Utc>>, _>("archived_at"),
+        // Set for an account derived from a seed phrase (see `wallet_seeds`).
+        "seed_id": r.get::<Option<Uuid>, _>("seed_id"),
+        "derivation_path": r.get::<Option<String>, _>("derivation_path"),
     })
 }
 
-const WALLET_COLS: &str = "id, name, chain, address, created_at, archived_at";
+pub(super) const WALLET_COLS: &str =
+    "id, name, chain, address, created_at, archived_at, seed_id, derivation_path";
 
 // ── Administration ───────────────────────────────────────────────────────────
 
