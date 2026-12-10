@@ -251,10 +251,12 @@ curl -X POST $SECRETD/api/v1/wallet-seeds -H "Authorization: Bearer $ADMIN" \
 
 The mnemonic is never returned when created, even when generated: an owner exports it
 (recorded as `wallet_seed.export`) to back it up. The mnemonic and passphrase are
-sealed under the KEK; a sealed seed is checked on opening against its first account
-(`m/44'/60'/0'/0/0`), so one moved from another row is refused. The same seed with the
-same passphrase can be held only once per organization at a time. A bad phrase is
-refused with the position of the unknown word or a checksum error, never the words.
+sealed under the KEK, each bound as associated data to its organization, seed id and
+first address (account `m/44'/60'/0'/0/0`), so copied into another seed's row they do
+not open; each derived account's key is bound to its own wallet row like any other.
+The same seed with the same passphrase can be held only once per organization at a
+time. A bad phrase is refused with the position of the unknown word or a checksum
+error, never the words.
 
 ### Grants
 
