@@ -139,3 +139,8 @@ html, body, #root {
 .data-table tbody tr:hover {
   background: var(--surface-2);
 }
+
+/* Hide a secret typed or shown in a textarea (which has no type="password"). */
+.text-security-disc {
+  -webkit-text-security: disc;
+}
