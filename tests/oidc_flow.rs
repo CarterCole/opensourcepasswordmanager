@@ -467,14 +467,52 @@ async fn sign_in_with_kith() {
     assert_eq!(r.location, "/ui/login?oidc=ok");
     assert_eq!(session_of(&open, &r).sub, cat_id.to_string());
     assert_eq!(user_count(&open, &cat.to_lowercase()).await, 0);
+    // A new database refuses a second account that differs only in case (migration
+    // 0011); one made before that can hold such a pair, so that case runs in a
+    // schema of its own with the index put back the way it was.
     let dee = format!("dee-{tag}@example.com");
     add_user(&open, &dee, true).await;
-    add_user(&open, &dee.to_uppercase(), true).await;
-    let (cb, cookie) = begin(&open, &idp, &format!("did:kith:dee{tag}"), Some(&dee), true).await;
+    let dup = sqlx::query("INSERT INTO users (org_id, email) VALUES ($1, $2)")
+        .bind(open.org)
+        .bind(dee.to_uppercase())
+        .execute(&open.pool)
+        .await;
+    assert!(dup.is_err(), "a case-only duplicate was accepted");
+    let schema = format!("oidc_dups_{tag}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&open.pool)
+        .await
+        .unwrap();
+    let sep = if db.contains('?') { '&' } else { '?' };
+    let legacy = self::app(
+        &format!("{db}{sep}options[search_path]={schema},public"),
+        &issuer,
+        true,
+    )
+    .await;
+    sqlx::query("DROP INDEX idx_users_email_lower")
+        .execute(&legacy.pool)
+        .await
+        .unwrap();
+    add_user(&legacy, &dee, true).await;
+    add_user(&legacy, &dee.to_uppercase(), true).await;
+    let (cb, cookie) = begin(
+        &legacy,
+        &idp,
+        &format!("did:kith:dee{tag}"),
+        Some(&dee),
+        true,
+    )
+    .await;
     assert_eq!(
-        get_req(&open, &cb, Some(&cookie)).await.location,
+        get_req(&legacy, &cb, Some(&cookie)).await.location,
         "/ui/login?oidc_error=ambiguous_account"
     );
+    legacy.pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&open.pool)
+        .await
+        .unwrap();
 
     // 7. Login CSRF: the callback must come from the browser that started the flow.
     let (cb, _cookie) = begin(&app, &idp, &sub, Some(&ada), true).await;
