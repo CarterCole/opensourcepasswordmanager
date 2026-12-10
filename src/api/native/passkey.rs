@@ -147,22 +147,20 @@ pub struct LoginStartBody {
     pub email: String,
 }
 
+/// The account's id, organization, stored address and passkeys. The typed address is
+/// matched without regard to case (see `find_login_account`).
 async fn load_user_creds(
     pool: &sqlx::PgPool,
     email: &str,
-) -> Option<(Uuid, Uuid, Vec<webauthn_rs::prelude::Passkey>)> {
-    let row = sqlx::query(
-        "SELECT id, org_id, webauthn_credentials FROM users WHERE email = $1 AND is_active = TRUE",
-    )
-    .bind(email)
-    .fetch_optional(pool)
-    .await
-    .ok()??;
+) -> Option<(Uuid, Uuid, String, Vec<webauthn_rs::prelude::Passkey>)> {
+    let row = crate::auth::email::find_login_account(pool, email)
+        .await
+        .ok()??;
     let creds = parse_credentials(
         &row.try_get::<serde_json::Value, _>("webauthn_credentials")
             .unwrap_or(json!([])),
     );
-    Some((row.get("id"), row.get("org_id"), creds))
+    Some((row.get("id"), row.get("org_id"), row.get("email"), creds))
 }
 
 pub async fn login_start(
@@ -173,7 +171,7 @@ pub async fn login_start(
         return disabled();
     }
 
-    let Some((_uid, _org, creds)) = load_user_creds(&s.pool, &body.email).await else {
+    let Some((_uid, _org, _email, creds)) = load_user_creds(&s.pool, &body.email).await else {
         return err(StatusCode::NOT_FOUND, "no passkeys for this account");
     };
     match s.passkey.start_authentication(&body.email, &creds) {
@@ -202,25 +200,24 @@ pub async fn login_finish(
     {
         return err(StatusCode::UNAUTHORIZED, "passkey authentication failed");
     }
-    let Some((uid, org, _creds)) = load_user_creds(&s.pool, &body.email).await else {
+    // The session and the audit log carry the address as the account stores it, not
+    // as it was typed.
+    let Some((uid, org, email, _creds)) = load_user_creds(&s.pool, &body.email).await else {
         return err(StatusCode::UNAUTHORIZED, "passkey authentication failed");
     };
 
     let roles = fetch_roles(&s.pool, uid, org).await;
-    match s
-        .sessions
-        .issue(uid, org, &body.email, roles, true, 86400 * 7)
-    {
+    match s.sessions.issue(uid, org, &email, roles, true, 86400 * 7) {
         Ok(t) => {
             super::audit::record(
                 &s.pool,
                 Some(org),
-                super::audit::Actor::user(uid, &body.email),
+                super::audit::Actor::user(uid, &email),
                 "auth.login",
                 super::audit::Target {
                     kind: "user",
                     id: Some(uid),
-                    name: Some(&body.email),
+                    name: Some(&email),
                 },
                 json!({ "provider": "passkey" }),
             )

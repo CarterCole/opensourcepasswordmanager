@@ -97,6 +97,15 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **Email and passkey sign-in ignore the case of the address.** `Ada@Example.com`
+  and `ada@example.com` reach the same account, and the login throttle counts every
+  spelling against one budget, so changing case does not buy more password guesses.
+  A new account cannot differ from an existing one only in case (a unique index on
+  `lower(email)`, migration 0011). A database that already holds such a pair keeps
+  working: an exact match still signs in to its own account, any other spelling is
+  refused rather than guessed, and the server logs a warning at every start (with
+  the query that lists them) until an administrator renames or deactivates the
+  extras; the next start then makes the index unique.
 - **Ciphertext is bound to its secret.** Someone who could write to the database
   could copy one secret's encrypted value, its nonce and its data key into another
   secret's row (or move a secret's row to another path), and the server would serve
