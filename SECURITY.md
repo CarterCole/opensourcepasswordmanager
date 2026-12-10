@@ -72,9 +72,15 @@ These are documented so operators can make informed decisions:
   with the KEK and the database, or control of the running server, can sign with every
   wallet. An owner can export a key (recorded as `wallet.export`). Keep amounts in
   delegated wallets to what you would accept losing to a compromised server.
-- **Wallet grants limit native value, not token amounts.** A contract call can move
-  ERC-20 tokens or grant an allowance without spending `value`, so the wei caps do not
-  limit it. Contract calls are off by default; when you allow them, restrict `to`.
+- **Wallet grants decode ERC-20 calls only.** Transfers and approvals on tokens listed
+  in a grant's `tokens` are capped per token, and recognized ERC-20 calls on other
+  contracts are refused. Other contract calls (`allow_contract_calls`, off by default)
+  are not decoded: a router, a multicall or an NFT contract can move assets the wei
+  caps do not see, including tokens through an allowance the grant approved. Restrict
+  `to` to contracts you trust. An approved allowance is counted once, when it is
+  signed; what the spender later pulls is not tracked. A token that does not follow
+  ERC-20 (fee-on-transfer, rebasing, hooks such as ERC-777) may move a different
+  amount than the call names.
 - **A Kith agent token is a bearer token for up to its lifetime** (15 minutes at a Kith
   hub). Revoking a grant takes effect at once; revoking the agent's device at the hub
   stops new tokens, not one already issued. secretd does not follow the hub's

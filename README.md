@@ -232,6 +232,15 @@ curl -X POST $SECRETD/api/v1/wallets/$WALLET/grants -H "Authorization: Bearer $A
     "to": ["0x…", "0x…"],
     "max_per_tx_wei": "50000000000000000",
     "max_per_day_wei": "200000000000000000",
+    "tokens": [{
+      "chain_id": 8453,
+      "contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "symbol": "USDC",
+      "to": ["0x…"],
+      "max_per_tx": "50000000",
+      "max_per_day": "200000000",
+      "spenders": ["0x…"]
+    }],
     "allow_contract_calls": false,
     "allow_message_signing": false
   },
@@ -255,9 +264,21 @@ are refused.
 - A transaction's cost is `value + gas_limit × max_fee_per_gas`, the most it can take
   from the wallet. It must fit `max_per_tx_wei`, and with what the grant signed in the
   last 24 hours, `max_per_day_wei`. Concurrent requests cannot overspend it.
-- **Contract calls** (`data`) are off unless allowed. A token transfer or approval is a
-  contract call whose amount is not in `value`, so the caps do not limit it: allow
-  contract calls only together with a `to` list of contracts you trust.
+- **ERC-20 tokens** are listed in `tokens`, one entry per contract and chain, with
+  amounts in the token's base units (`50000000` is 50 USDC). A call to a listed
+  contract is decoded and must be `transfer`, `transferFrom`, `approve`,
+  `increaseAllowance` or `decreaseAllowance`; anything else on it is refused, and it
+  must not send `value`. The recipient must be in the entry's `to`, and the amount must
+  fit `max_per_tx` and, with what the grant moved or approved of that token in the last
+  24 hours, `max_per_day`. Concurrent requests cannot overspend it. Approvals are
+  refused unless the entry lists `spenders`; an approval counts in full against the
+  caps, and an unlimited one never fits. Setting an allowance to zero or lowering one
+  is always allowed and counts nothing. Gas still counts against the wei caps. The
+  grant's own `to` and `allow_contract_calls` do not apply to a listed token.
+- **Other contract calls** (`data`) are off unless `allow_contract_calls` is set, and
+  then go only to the addresses in `to`. Their effects are not decoded, so the caps
+  limit only their wei: list only contracts you trust. An ERC-20 transfer or approval
+  on a contract not in `tokens` is refused even then.
 - **Message signing** (EIP-191 `personal_sign`) is off unless allowed, because a signed
   message can authorize things off-chain. Typed data (EIP-712) is not offered.
 - Contract creation is never allowed.

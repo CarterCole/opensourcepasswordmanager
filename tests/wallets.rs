@@ -20,7 +20,10 @@ use opensourcepasswordmanager::{
     },
     config::{AuthConfig, Config},
     core::CryptoEngine,
-    wallet::evm::{hex_encode, Address, Eip1559Tx, EvmKey},
+    wallet::{
+        erc20,
+        evm::{hex_encode, Address, Eip1559Tx, EvmKey},
+    },
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -37,6 +40,8 @@ const AUD: &str = "api://secretd";
 const KEY: &str = "4646464646464646464646464646464646464646464646464646464646464646";
 const KEY_ADDRESS: &str = "0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F";
 const ALICE: &str = "0x3535353535353535353535353535353535353535";
+const USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const SPENDER: &str = "0x1111111111111111111111111111111111111111";
 
 async fn call(
     app: &Router,
@@ -542,6 +547,157 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     )
     .unwrap();
     assert_eq!(who.to_string(), race_wallet["address"].as_str().unwrap());
+
+    // ── Token transfers count against per-token caps ────────────────────────
+    let (_, token_wallet) = call(
+        &app,
+        "POST",
+        "/api/v1/wallets",
+        Some(admin),
+        json!({"name": format!("tokens-{tag}")}),
+    )
+    .await;
+    let token_wid = token_wallet["id"].as_str().unwrap().to_string();
+    let (st, g) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/wallets/{token_wid}/grants"),
+        Some(admin),
+        json!({
+            "delegate": {"subject": "did:kith:tokenbot"},
+            "limits": {
+                "chain_ids": [8453], "to": [ALICE], "max_per_tx_wei": "1000000",
+                "tokens": [{
+                    "chain_id": 8453, "contract": USDC, "symbol": "USDC",
+                    "to": [ALICE], "max_per_tx": "100", "max_per_day": "300",
+                    "spenders": [SPENDER],
+                }],
+            },
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{g}");
+    assert_eq!(g["limits"]["tokens"][0]["max_per_day"], "300");
+    // A token entry on a chain the grant does not cover is refused.
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/wallets/{token_wid}/grants"),
+        Some(admin),
+        json!({
+            "delegate": {"subject": "did:kith:tokenbot"},
+            "limits": {"chain_ids": [8453], "to": "*", "max_per_tx_wei": "1",
+                       "tokens": [{"chain_id": 1, "contract": USDC, "to": "*", "max_per_tx": "1"}]},
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let tokenbot = hub.token(|c| c["sub"] = json!("did:kith:tokenbot"));
+    let token_uri = format!("/api/v1/agent/wallets/{token_wid}/transactions");
+    let usdc = |data: Vec<u8>| {
+        json!({
+            "chain_id": 8453, "nonce": 0, "to": USDC, "data": format!("0x{}", hex_encode(&data)),
+            "gas_limit": 60000, "max_fee_per_gas": "10", "max_priority_fee_per_gas": "1",
+        })
+    };
+    let alice = Address::parse(ALICE).unwrap();
+    let spender = Address::parse(SPENDER).unwrap();
+    let (st, signed) = call(
+        &app,
+        "POST",
+        &token_uri,
+        Some(&tokenbot),
+        usdc(erc20::encode_transfer(&alice, 100)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{signed}");
+    assert_eq!(signed["cost_wei"], "600000");
+    assert_eq!(signed["token"]["amount"], "100");
+    assert_eq!(signed["token"]["function"], "transfer");
+    assert_eq!(signed["token"]["to"], ALICE);
+    // Over the per-call cap, to someone else, an unlimited approval, a spender not
+    // listed, an unknown function: refused.
+    for data in [
+        erc20::encode_transfer(&alice, 101),
+        erc20::encode_transfer(&Address([1; 20]), 1),
+        {
+            let mut d = erc20::encode_approve(&spender, 0);
+            d[36..].fill(0xff);
+            d
+        },
+        erc20::encode_approve(&alice, 1),
+        vec![0x40, 0xc1, 0x0f, 0x19],
+    ] {
+        let (st, e) = call(&app, "POST", &token_uri, Some(&tokenbot), usdc(data)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
+    }
+    // An approval counts too: 100 sent + 150 approved leaves 50 for the day.
+    let (st, e) = call(
+        &app,
+        "POST",
+        &token_uri,
+        Some(&tokenbot),
+        usdc(erc20::encode_approve(&spender, 100)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (st, e) = call(
+        &app,
+        "POST",
+        &token_uri,
+        Some(&tokenbot),
+        usdc(erc20::encode_approve(&spender, 50)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+
+    // Racing: 50 left, ten requests for 20 each. Two fit.
+    let attempts = (0..10).map(|_| {
+        let (app, uri, t) = (app.clone(), token_uri.clone(), tokenbot.clone());
+        let body = usdc(erc20::encode_transfer(&alice, 20));
+        tokio::spawn(async move { call(&app, "POST", &uri, Some(&t), body).await.0 })
+    });
+    let mut ok = 0;
+    for a in attempts {
+        if a.await.unwrap() == StatusCode::OK {
+            ok += 1;
+        }
+    }
+    assert_eq!(ok, 2);
+    let (st, e) = call(
+        &app,
+        "POST",
+        &token_uri,
+        Some(&tokenbot),
+        usdc(erc20::encode_transfer(&alice, 11)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("24-hour"));
+    // Revoking an allowance still works with the day's cap used up.
+    let (st, e) = call(
+        &app,
+        "POST",
+        &token_uri,
+        Some(&tokenbot),
+        usdc(erc20::encode_approve(&spender, 0)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (_, sigs) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/wallets/{token_wid}/signatures"),
+        Some(admin),
+        json!({}),
+    )
+    .await;
+    let sigs = sigs["signatures"].as_array().unwrap();
+    assert_eq!(sigs.len(), 6);
+    assert_eq!(sigs[0]["token"]["function"], "approve");
+    assert_eq!(sigs[0]["token"]["amount"], "0");
+    assert_eq!(sigs[0]["token"]["contract"], USDC);
 
     // ── Revoking ends it at once ────────────────────────────────────────────
     let (st, sigs) = call(

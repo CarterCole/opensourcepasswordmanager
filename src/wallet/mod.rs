@@ -1,10 +1,12 @@
 //! Crypto wallets held in secretd and signed with on a delegate's behalf.
 //!
 //! - [`evm`]: secp256k1 keys, addresses, EIP-1559 transactions, EIP-191 messages.
+//! - [`erc20`]: ERC-20 calls, decoded so grants can cap token amounts.
 //! - [`policy`]: who a grant is for (a Kith agent identity) and what it may sign.
 //!
 //! A wallet's key is sealed under the KEK at rest. It is opened only to sign, after
 //! the grant's limits have been checked, and is never returned to a delegate.
+pub mod erc20;
 pub mod evm;
 pub mod policy;
 
