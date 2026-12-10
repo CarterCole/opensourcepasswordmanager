@@ -4,6 +4,18 @@ on:
   push:
     branches:
       - main
+  pull_request:
+  workflow_dispatch:
+
+# Read-only token: pull requests from forks run with no secrets and cannot write.
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its run that is still going; runs on main
+# always finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
