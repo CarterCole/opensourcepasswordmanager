@@ -7,5 +7,6 @@ pub mod ratelimit;
 pub mod router;
 pub mod totp;
 pub mod users;
+pub mod wallet_seeds;
 pub mod wallets;
 pub use router::native_router;
