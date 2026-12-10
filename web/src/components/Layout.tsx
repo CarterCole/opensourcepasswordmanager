@@ -9,10 +9,16 @@ function Breadcrumb() {
   const location = useLocation()
   const parts = location.pathname.split('/').filter(Boolean)
 
-  const crumbs = parts.map((part, i) => ({
-    label: decodeURIComponent(part),
-    to: '/' + parts.slice(0, i + 1).join('/'),
-  }))
+  const crumbs = parts.map((part, i) => {
+    const label = decodeURIComponent(part)
+    // A record id (e.g. a wallet's) is shortened, and keeps its case.
+    const isId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(label)
+    return {
+      label: isId ? `${label.slice(0, 8)}…` : label,
+      isId,
+      to: '/' + parts.slice(0, i + 1).join('/'),
+    }
+  })
 
   return (
     <nav className="flex items-center gap-1 text-sm text-muted">
@@ -20,7 +26,9 @@ function Breadcrumb() {
         <span key={crumb.to} className="flex items-center gap-1">
           {i > 0 && <ChevronRight size={12} className="text-border" />}
           {i === crumbs.length - 1 ? (
-            <span className="text-txt font-medium capitalize">{crumb.label}</span>
+            <span className={`text-txt font-medium ${crumb.isId ? 'font-mono text-xs' : 'capitalize'}`}>
+              {crumb.label}
+            </span>
           ) : (
             <Link
               to={crumb.to}

@@ -33,7 +33,8 @@ you control.
 - **[Crypto wallets for agents](#crypto-wallets-delegated-to-kith-agents)** — EVM
   wallets whose keys stay sealed in secretd, which signs for a Kith agent identity
   within the limits of a revocable grant. The agent never gets the key.
-- **Web UI** — a small React dashboard for browsing and editing secrets.
+- **Web UI** — a small React dashboard for browsing and editing secrets, managing API
+  keys, and managing wallets, seed phrases and agent grants.
 
 ## Quick start (no Docker)
 
@@ -200,6 +201,10 @@ conformance vectors are part of the test suite): `typ: at+jwt`, EdDSA, a `kid` f
 hub's JWKS, `iss`, a single `aud`, times with 60 s of leeway, and a well-formed `inst`.
 
 ### Wallets (owner or admin)
+
+Everything below can also be done on the web UI's **Wallets** page: create or import
+wallets and seed phrases, derive accounts, grant and revoke agent access, see what was
+signed, and (owners only, after typing the address back) export a key or phrase.
 
 ```bash
 # Generate a key in secretd (or import one with "private_key": "0x…")

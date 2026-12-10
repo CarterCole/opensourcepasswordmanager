@@ -356,3 +356,212 @@ export function deleteSyncConfig(id: string): Promise<unknown> {
     method: 'DELETE',
   })
 }
+
+// ── Wallets ───────────────────────────────────────────────────────────────────
+// Keys, mnemonics and passphrases are sent to the server and never come back,
+// except through the owner-only export calls below.
+
+export interface Wallet {
+  id: string
+  name: string
+  chain: string
+  address: string
+  created_at: string
+  archived_at: string | null
+  /** Set for an account derived from a seed phrase. */
+  seed_id: string | null
+  derivation_path: string | null
+}
+
+export function listWallets(): Promise<Wallet[]> {
+  return request<{ wallets: Wallet[] }>('/api/v1/wallets').then((r) => r.wallets)
+}
+
+export function getWallet(id: string): Promise<Wallet> {
+  return request<Wallet>(`/api/v1/wallets/${encodeURIComponent(id)}`)
+}
+
+export interface CreateWallet {
+  name: string
+  /** Import this key (64 hex digits). A new key is generated when absent. */
+  private_key?: string
+}
+
+export function createWallet(body: CreateWallet): Promise<Wallet> {
+  return request<Wallet>('/api/v1/wallets', { method: 'POST', body: JSON.stringify(body) })
+}
+
+export function archiveWallet(id: string): Promise<void> {
+  return request<void>(`/api/v1/wallets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export interface ExportedKey {
+  address: string
+  private_key: string
+}
+
+/** Owner only. `confirm_address` must be the wallet's address. */
+export function exportWalletKey(id: string, confirm_address: string): Promise<ExportedKey> {
+  return request<ExportedKey>(`/api/v1/wallets/${encodeURIComponent(id)}/export`, {
+    method: 'POST',
+    body: JSON.stringify({ confirm_address }),
+    cache: 'no-store',
+  })
+}
+
+/** `"*"` for any address, or a list of addresses. */
+export type Recipients = '*' | string[]
+
+export interface Delegate {
+  subject: string
+  device?: string | null
+  instance?: string | null
+  require_agent?: boolean
+}
+
+export interface TokenLimit {
+  chain_id: number
+  contract: string
+  symbol?: string
+  to: Recipients
+  /** Base units, as a decimal string. */
+  max_per_tx: string
+  max_per_day?: string | null
+  spenders?: Recipients | null
+}
+
+export interface Limits {
+  chain_ids: number[]
+  to: Recipients
+  /** Wei, as a decimal string. */
+  max_per_tx_wei: string
+  max_per_day_wei?: string | null
+  tokens?: TokenLimit[]
+  allow_contract_calls?: boolean
+  allow_message_signing?: boolean
+}
+
+export interface Grant {
+  id: string
+  wallet_id: string
+  issuer: string
+  delegate: Delegate
+  limits: Limits
+  note: string | null
+  created_at: string
+  expires_at: string | null
+  revoked_at: string | null
+}
+
+export interface CreateGrant {
+  delegate: Delegate
+  limits: Limits
+  expires_at?: string | null
+  note?: string | null
+}
+
+export function listGrants(walletId: string): Promise<Grant[]> {
+  return request<{ grants: Grant[] }>(`/api/v1/wallets/${encodeURIComponent(walletId)}/grants`).then(
+    (r) => r.grants
+  )
+}
+
+export function createGrant(walletId: string, body: CreateGrant): Promise<Grant> {
+  return request<Grant>(`/api/v1/wallets/${encodeURIComponent(walletId)}/grants`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function revokeGrant(walletId: string, grantId: string): Promise<void> {
+  return request<void>(
+    `/api/v1/wallets/${encodeURIComponent(walletId)}/grants/${encodeURIComponent(grantId)}`,
+    { method: 'DELETE' }
+  )
+}
+
+export interface WalletSignature {
+  id: number
+  grant_id: string | null
+  kind: string
+  chain_id: number | null
+  to: string | null
+  value_wei: string | null
+  cost_wei: string | null
+  tx_hash: string | null
+  token: { contract: string; function: string | null; to: string | null; amount: string | null } | null
+  agent: { subject: string; device: string | null; instance: string | null }
+  created_at: string
+}
+
+export function listWalletSignatures(walletId: string): Promise<WalletSignature[]> {
+  return request<{ signatures: WalletSignature[] }>(
+    `/api/v1/wallets/${encodeURIComponent(walletId)}/signatures`
+  ).then((r) => r.signatures)
+}
+
+// ── Seed phrases ──────────────────────────────────────────────────────────────
+
+export interface WalletSeed {
+  id: string
+  name: string
+  chain: string
+  words: number
+  has_passphrase: boolean
+  first_address: string
+  created_at: string
+  archived_at: string | null
+  accounts: Wallet[]
+}
+
+export function listSeeds(): Promise<WalletSeed[]> {
+  return request<{ seeds: WalletSeed[] }>('/api/v1/wallet-seeds').then((r) => r.seeds)
+}
+
+export interface CreateSeed {
+  name: string
+  /** Import these words. A new mnemonic is generated when absent. */
+  mnemonic?: string
+  /** Words in a generated mnemonic. */
+  words?: number
+  passphrase?: string
+  /** Accounts to derive now, from index 0. */
+  accounts?: number
+}
+
+export function createSeed(body: CreateSeed): Promise<WalletSeed> {
+  return request<WalletSeed>('/api/v1/wallet-seeds', { method: 'POST', body: JSON.stringify(body) })
+}
+
+export interface DeriveAccount {
+  index?: number
+  path?: string
+  name?: string
+}
+
+export function deriveAccount(seedId: string, body: DeriveAccount): Promise<Wallet> {
+  return request<Wallet>(`/api/v1/wallet-seeds/${encodeURIComponent(seedId)}/accounts`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function archiveSeed(seedId: string): Promise<void> {
+  return request<void>(`/api/v1/wallet-seeds/${encodeURIComponent(seedId)}`, { method: 'DELETE' })
+}
+
+export interface ExportedSeed {
+  first_address: string
+  words: number
+  mnemonic: string
+  passphrase?: string
+}
+
+/** Owner only. `confirm_address` must be the seed's first address. */
+export function exportSeed(seedId: string, confirm_address: string): Promise<ExportedSeed> {
+  return request<ExportedSeed>(`/api/v1/wallet-seeds/${encodeURIComponent(seedId)}/export`, {
+    method: 'POST',
+    body: JSON.stringify({ confirm_address }),
+    cache: 'no-store',
+  })
+}

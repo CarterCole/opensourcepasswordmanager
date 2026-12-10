@@ -6,6 +6,8 @@ import Secrets from './pages/Secrets'
 import ApiKeys from './pages/ApiKeys'
 import Sync from './pages/Sync'
 import AuditLog from './pages/AuditLog'
+import Wallets from './pages/wallets/Wallets'
+import WalletDetail from './pages/wallets/WalletDetail'
 import { ToastProvider } from './components/Toast'
 import { isAuthed } from './api/client'
 
@@ -41,6 +43,8 @@ export default function App() {
               <Route index element={<Navigate to="/secrets" replace />} />
               <Route path="secrets" element={<Secrets />} />
               <Route path="secrets/:mount/*" element={<Secrets />} />
+              <Route path="wallets" element={<Wallets />} />
+              <Route path="wallets/:id" element={<WalletDetail />} />
               <Route path="api-keys" element={<ApiKeys />} />
               <Route path="sync" element={<Sync />} />
               <Route path="audit" element={<AuditLog />} />
