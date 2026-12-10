@@ -40,6 +40,10 @@ jwt_secret = "<openssl rand -base64 48>"
 #
 # Browser access from other origins is off by default. To allow specific sites:
 #   SECRETD_CORS_ORIGINS=https://admin.example.com,https://tools.example.com
+#
+# Values written before encryption was bound to its record are read and re-encrypted
+# at startup. Once every instance is upgraded and has started once, refuse them:
+#   SECRETD_LEGACY_CIPHERTEXT=reject
 
 [storage]
 # postgres | sqlite | redis

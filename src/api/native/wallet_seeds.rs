@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use super::audit::{self, Actor, Target};
 use super::router::{require_admin, require_auth};
-use super::wallets::{db_err, err, org_of, wallet_json, WalletState, WALLET_COLS};
+use super::wallets::{
+    db_err, err, org_of, wallet_conflict, wallet_json, WalletState, LIVE_ADDRESS_INDEX, WALLET_COLS,
+};
 use crate::auth::Claims;
 use crate::wallet::{
     self,
@@ -267,10 +269,14 @@ async fn create_seed(
         match w {
             Ok(w) => wallets.push(wallet_json(&w)),
             Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
-                return err(
-                    StatusCode::CONFLICT,
-                    format!("a wallet named {wname:?} exists: choose another seed name"),
-                )
+                return if d.constraint() == Some(LIVE_ADDRESS_INDEX) {
+                    wallet_conflict(&*d, &wname)
+                } else {
+                    err(
+                        StatusCode::CONFLICT,
+                        format!("a wallet named {wname:?} exists: choose another seed name"),
+                    )
+                }
             }
             Err(e) => return db_err(e),
         }
@@ -540,10 +546,7 @@ async fn derive_account(
     let w = match w {
         Ok(w) => w,
         Err(sqlx::Error::Database(d)) if d.is_unique_violation() => {
-            return err(
-                StatusCode::CONFLICT,
-                format!("a wallet named {wname:?} exists"),
-            )
+            return wallet_conflict(&*d, &wname)
         }
         Err(e) => return db_err(e),
     };

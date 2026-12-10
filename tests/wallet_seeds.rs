@@ -35,6 +35,8 @@ const HUB: &str = "https://hub.example";
 const AUD: &str = "api://secretd";
 /// The development mnemonic every Ethereum toolkit ships (Hardhat, Anvil).
 const WORDS: &str = "test test test test test test test test test test test junk";
+/// The private key of `ACCOUNTS[0]`, as those toolkits print it.
+const HARDHAT_KEY_0: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const ACCOUNTS: [&str; 3] = [
     "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
     "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
@@ -193,11 +195,18 @@ async fn seed_phrase_wallets() {
     }
     let (owner, admin, dev) = (&tokens[0], &tokens[1], &tokens[2]);
 
-    // A seed is held once per organization: retire earlier runs' seeds.
+    // A seed, and an address, is held once per organization: retire earlier runs'
+    // seeds and their accounts.
     sqlx::query("UPDATE wallet_seeds SET archived_at = NOW() WHERE archived_at IS NULL")
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE wallets SET archived_at = NOW() WHERE seed_id IS NOT NULL AND archived_at IS NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let seeds = "/api/v1/wallet-seeds";
     // Its own agent, so the wallet test's agent sees none of these grants.
     let bot_did = format!("did:kith:seed-bot-{tag}");
@@ -303,6 +312,22 @@ async fn seed_phrase_wallets() {
         )
         .is_err());
     }
+
+    // A derived account's key imported as a plain wallet is refused: one key, one
+    // live wallet.
+    let (st, dup) = call(
+        &app,
+        "POST",
+        "/api/v1/wallets",
+        Some(admin),
+        json!({"name": format!("dup-{tag}"), "private_key": HARDHAT_KEY_0}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(
+        dup["error"],
+        "a live wallet here already holds this address"
+    );
 
     // The same seed twice is refused; with a passphrase it is another wallet.
     let (st, _) = call(

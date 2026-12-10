@@ -242,6 +242,14 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     assert!(Address::parse(generated["address"].as_str().unwrap()).is_ok());
     assert!(generated.get("private_key").is_none());
 
+    // One live wallet per address: retire earlier runs' copies of this key.
+    sqlx::query(
+        "UPDATE wallets SET archived_at = NOW() WHERE address = $1 AND archived_at IS NULL",
+    )
+    .bind(KEY_ADDRESS)
+    .execute(&pool)
+    .await
+    .unwrap();
     let (st, w) = call(
         &app,
         "POST",
@@ -251,6 +259,16 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{w}");
+    // The same key twice is refused while one is live.
+    let (st, again) = call(
+        &app,
+        "POST",
+        "/api/v1/wallets",
+        Some(admin),
+        json!({"name": format!("again-{tag}"), "private_key": format!("0x{KEY}")}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{again}");
     assert_eq!(w["address"], KEY_ADDRESS);
     let wid = w["id"].as_str().unwrap().to_string();
     // Stored sealed, not in the clear.
@@ -733,8 +751,9 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     assert!(mine["wallets"].as_array().unwrap().is_empty());
 
     // ── A sealed key only opens in its own wallet's record ──────────────────
-    // Copy the generated wallet's key and address over the race wallet's: the
-    // address check alone would pass, the binding to the wallet id does not.
+    // Copy the generated wallet's key and address over the race wallet's (archived,
+    // as one address has one live wallet): the address check alone would pass, the
+    // binding to the wallet id does not.
     let (_, victim) = call(
         &app,
         "POST",
@@ -745,8 +764,8 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     .await;
     let victim_id = victim["id"].as_str().unwrap().to_string();
     sqlx::query(
-        "UPDATE wallets SET (key_sealed, address) =
-            (SELECT key_sealed, address FROM wallets WHERE id = $1::uuid)
+        "UPDATE wallets SET (key_sealed, address, archived_at) =
+            (SELECT key_sealed, address, NOW() FROM wallets WHERE id = $1::uuid)
          WHERE id = $2::uuid",
     )
     .bind(generated["id"].as_str().unwrap())
@@ -764,6 +783,8 @@ async fn wallets_are_delegated_to_kith_agents_within_limits() {
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{e}");
     assert!(e.get("private_key").is_none());
+    // Like every API here, a 5xx says nothing more.
+    assert_eq!(e["error"], "internal error");
     // Moving a wallet to another organization breaks it the same way.
     sqlx::query("INSERT INTO organizations (name, slug) VALUES ('other', $1)")
         .bind(format!("other-{tag}"))
