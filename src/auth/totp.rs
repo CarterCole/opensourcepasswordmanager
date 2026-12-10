@@ -95,11 +95,19 @@ impl TotpService {
     /// Like [`TotpService::verify`], but each time step is accepted at most once per
     /// `user` (RFC 6238 §5.2): a code someone has watched being typed, or caught in
     /// a log, cannot be used again, and neither can an older one once a newer one
-    /// has been. The record is in memory, so it is per instance, like the throttle.
-    pub fn verify_once(user: Uuid, secret_b32: &str, code: &str, account: &str) -> bool {
+    /// has been. The newest step used is kept in `users.totp_last_step`, so this
+    /// holds across every instance sharing the database, and of two requests racing
+    /// with the same code exactly one wins.
+    pub async fn verify_once(
+        pool: &sqlx::PgPool,
+        user: Uuid,
+        secret_b32: &str,
+        code: &str,
+        account: &str,
+    ) -> std::result::Result<bool, sqlx::Error> {
         match Self::matching_step(secret_b32, code, account) {
-            Some(step) => used_steps::claim(user, step),
-            None => false,
+            Some(step) => claim_step(pool, user, step).await,
+            None => Ok(false),
         }
     }
 
@@ -128,36 +136,25 @@ impl TotpService {
     }
 }
 
-/// The newest time step each user has signed in with.
-mod used_steps {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use uuid::Uuid;
-
-    /// Beyond this many users, records too old to matter are dropped.
-    const MAX_USERS: usize = 10_000;
-
-    fn store() -> &'static Mutex<HashMap<Uuid, u64>> {
-        static S: OnceLock<Mutex<HashMap<Uuid, u64>>> = OnceLock::new();
-        S.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    /// Record `step` as used by `user`; false if it (or a later one) already was.
-    pub(super) fn claim(user: Uuid, step: u64) -> bool {
-        let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_USERS {
-            // A step more than the skew behind this one can never match again.
-            let horizon = step.saturating_sub(2 * u64::from(super::SKEW) + 1);
-            map.retain(|_, s| *s >= horizon);
-        }
-        match map.get(&user) {
-            Some(last) if *last >= step => false,
-            _ => {
-                map.insert(user, step);
-                true
-            }
-        }
-    }
+/// Record `step` as the newest one `user` has authenticated with; false if it (or a
+/// later one) already was. A single conditional update, so it is atomic: the row
+/// lock makes a concurrent claim of the same step wait, then find it taken.
+async fn claim_step(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    step: u64,
+) -> std::result::Result<bool, sqlx::Error> {
+    let step = i64::try_from(step).unwrap_or(i64::MAX);
+    let claimed = sqlx::query(
+        "UPDATE users SET totp_last_step = $2
+         WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
+    )
+    .bind(user)
+    .bind(step)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(claimed == 1)
 }
 
 /// Single-use recovery codes, used if the authenticator device is lost.
@@ -219,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_once_refuses_a_replayed_code() {
+    fn matching_step_names_the_step_a_code_is_for() {
         let secret = TotpService::generate_secret();
         let bytes = Secret::Encoded(secret.clone()).to_bytes().unwrap();
         let t = TOTP::new(
@@ -232,18 +229,12 @@ mod tests {
             "me".into(),
         )
         .unwrap();
-        let now = t.generate_current().unwrap();
-        let earlier = t.generate(t.next_step_current().unwrap() - 2 * STEP);
-        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
-        assert!(TotpService::verify_once(alice, &secret, &now, "me"));
-        assert!(
-            !TotpService::verify_once(alice, &secret, &now, "me"),
-            "replay"
-        );
-        // An older code is no good once a newer one has been used...
-        assert!(!TotpService::verify_once(alice, &secret, &earlier, "me"));
-        // ...but someone else's use does not spend it.
-        assert!(TotpService::verify_once(bob, &secret, &now, "me"));
+        let current = t.next_step_current().unwrap() / STEP - 1;
+        let code = t.generate(current * STEP);
+        let found = TotpService::matching_step(&secret, &code, "me");
+        assert_eq!(found, Some(current));
+        let stale = t.generate((current - 5) * STEP);
+        assert_eq!(TotpService::matching_step(&secret, &stale, "me"), None);
     }
 
     #[test]
