@@ -35,7 +35,7 @@ use crate::auth::Claims;
 use crate::wallet::{
     self,
     evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx, EvmKey},
-    policy::{parse_amount, Delegate, Limits},
+    policy::{parse_amount, Checked, Delegate, Limits},
     CHAIN_EVM,
 };
 
@@ -597,7 +597,8 @@ async fn list_signatures(
     let rows = sqlx::query(
         "SELECT id, grant_id, kind, chain_id, to_address, value_wei::text AS value_wei,
                 cost_wei::text AS cost_wei, tx_hash, agent_subject, agent_device,
-                agent_instance, created_at
+                agent_instance, created_at, token_contract, token_function, token_to,
+                token_amount::text AS token_amount
          FROM wallet_signatures WHERE wallet_id = $1 ORDER BY id DESC LIMIT 500",
     )
     .bind(id)
@@ -617,6 +618,12 @@ async fn list_signatures(
                         "value_wei": r.get::<Option<String>, _>("value_wei"),
                         "cost_wei": r.get::<Option<String>, _>("cost_wei"),
                         "tx_hash": r.get::<Option<String>, _>("tx_hash"),
+                        "token": r.get::<Option<String>, _>("token_contract").map(|c| json!({
+                            "contract": c,
+                            "function": r.get::<Option<String>, _>("token_function"),
+                            "to": r.get::<Option<String>, _>("token_to"),
+                            "amount": r.get::<Option<String>, _>("token_amount"),
+                        })),
                         "agent": {
                             "subject": r.get::<String, _>("agent_subject"),
                             "device": r.get::<Option<String>, _>("agent_device"),
@@ -809,31 +816,50 @@ async fn sign_for_agent(
 
     // The first grant that allows it.
     let mut refusal = String::new();
-    let mut chosen: Option<(&GrantRow, u128)> = None;
+    let mut chosen: Option<(&GrantRow, Checked)> = None;
     for g in &grants {
         let verdict = match &req {
             Request::Tx(t) => {
-                let spent: Option<String> = match sqlx::query_scalar(
+                // The grant rows are locked above, so these sums cannot go stale
+                // before this request's row is written.
+                let spent = match sum_24h(
+                    &mut tx,
                     "SELECT COALESCE(SUM(cost_wei), 0)::text FROM wallet_signatures
                      WHERE grant_id = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+                    g.id,
+                    None,
                 )
-                .bind(g.id)
-                .fetch_one(&mut *tx)
                 .await
                 {
                     Ok(v) => v,
                     Err(e) => return db_err(e),
                 };
-                let spent = spent
-                    .and_then(|v| v.parse::<u128>().ok())
-                    .unwrap_or(u128::MAX);
-                g.limits.check_tx(t, spent)
+                let token_spent = match g.limits.token_for(t) {
+                    None => 0,
+                    Some(tok) => match sum_24h(
+                        &mut tx,
+                        "SELECT COALESCE(SUM(token_amount), 0)::text FROM wallet_signatures
+                         WHERE grant_id = $1 AND chain_id = $2 AND token_contract = $3
+                           AND created_at > NOW() - INTERVAL '24 hours'",
+                        g.id,
+                        Some((tok.chain_id as i64, tok.contract.to_string())),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => return db_err(e),
+                    },
+                };
+                g.limits.check_tx(t, spent, token_spent)
             }
-            Request::Message(_) => g.limits.check_message().map(|_| 0),
+            Request::Message(_) => g.limits.check_message().map(|_| Checked {
+                cost_wei: 0,
+                token: None,
+            }),
         };
         match verdict {
-            Ok(cost) => {
-                chosen = Some((g, cost));
+            Ok(c) => {
+                chosen = Some((g, c));
                 break;
             }
             Err(d) => refusal = d.0,
@@ -846,7 +872,7 @@ async fn sign_for_agent(
     };
     let who = json!({ "subject": p.subject, "device": p.device, "instance": p.instance,
                       "jti": p.jti, "issuer": p.issuer });
-    let Some((g, cost)) = chosen else {
+    let Some((g, checked)) = chosen else {
         drop(tx);
         let g = &grants[0];
         audit::record(
@@ -882,7 +908,16 @@ async fn sign_for_agent(
         }
     };
 
-    let (kind, body, record) = match &req {
+    let cost = checked.cost_wei;
+    let token = checked.token.as_ref().map(|u| {
+        json!({
+            "contract": u.contract.to_string(),
+            "function": u.call.function(),
+            "to": u.call.counterparty().to_string(),
+            "amount": u.counted.to_string(),
+        })
+    });
+    let (kind, mut body, record) = match &req {
         Request::Tx(t) => {
             let signed = match key.sign_eip1559(t) {
                 Ok(x) => x,
@@ -923,13 +958,19 @@ async fn sign_for_agent(
         }
     };
     drop(key);
+    if let Some(t) = &token {
+        body["token"] = t.clone();
+    }
 
     let (chain_id, to, value, hash) = record;
+    let tu = checked.token.as_ref();
     let inserted = sqlx::query(
         "INSERT INTO wallet_signatures
             (wallet_id, grant_id, kind, chain_id, to_address, value_wei, cost_wei, tx_hash,
-             agent_subject, agent_device, agent_instance, token_jti)
-         VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8, $9, $10, $11, $12)",
+             agent_subject, agent_device, agent_instance, token_jti,
+             token_contract, token_function, token_to, token_amount)
+         VALUES ($1, $2, $3, $4, $5, $6::numeric, $7::numeric, $8, $9, $10, $11, $12,
+                 $13, $14, $15, $16::numeric)",
     )
     .bind(wallet_id)
     .bind(g.id)
@@ -943,6 +984,10 @@ async fn sign_for_agent(
     .bind(&p.device)
     .bind(&p.instance)
     .bind(&p.jti)
+    .bind(tu.map(|u| u.contract.to_string()))
+    .bind(tu.map(|u| u.call.function()))
+    .bind(tu.map(|u| u.call.counterparty().to_string()))
+    .bind(tu.map(|u| u.counted.to_string()))
     .execute(&mut *tx)
     .await;
     // Not recorded, not returned: the record is what the daily limit counts.
@@ -968,10 +1013,26 @@ async fn sign_for_agent(
         },
         json!({ "agent": who, "grant_id": g.id, "chain_id": chain_id, "to": to,
                 "value_wei": value, "cost_wei": cost.to_string(), "tx_hash": hash,
-                "grant_expires_at": g.expires_at }),
+                "token": token, "grant_expires_at": g.expires_at }),
     )
     .await;
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// A 24-hour total from `wallet_signatures`, as a `u128`. A total that does not fit
+/// counts as everything, so it refuses rather than wraps.
+async fn sum_24h(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sql: &str,
+    grant: Uuid,
+    token: Option<(i64, String)>,
+) -> Result<u128, sqlx::Error> {
+    let mut q = sqlx::query_scalar::<_, Option<String>>(sql).bind(grant);
+    if let Some((chain, contract)) = token {
+        q = q.bind(chain).bind(contract);
+    }
+    let v = q.fetch_one(&mut **tx).await?;
+    Ok(v.and_then(|v| v.parse::<u128>().ok()).unwrap_or(u128::MAX))
 }
 
 async fn agent_sign_transaction(
