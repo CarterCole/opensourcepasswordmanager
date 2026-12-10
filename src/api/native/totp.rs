@@ -22,17 +22,9 @@ pub struct CodeBody {
 /// only a million values, so without this a stolen session could simply try them
 /// all, for instance to switch 2FA off.
 #[allow(clippy::result_large_err)]
-fn throttle(uid: Uuid) -> Result<String, axum::response::Response> {
+async fn throttle(s: &NativeState, uid: Uuid) -> Result<String, axum::response::Response> {
     let key = format!("totp:{uid}");
-    match super::ratelimit::check_and_record(&key) {
-        Ok(()) => Ok(key),
-        Err(retry) => Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", retry.to_string())],
-            Json(json!({"error": "too many attempts; try again later"})),
-        )
-            .into_response()),
-    }
+    super::ratelimit::gate(&s.pool, &key).await.map(|()| key)
 }
 
 /// Record a change to an account's second factor.
@@ -221,18 +213,22 @@ pub async fn verify(
                 .into_response()
         }
     };
-    let rl_key = match throttle(uid) {
+    let rl_key = match throttle(&s, uid).await {
         Ok(k) => k,
         Err(r) => return r,
     };
-    if !TotpService::verify_once(uid, &secret, &body.code, &email) {
+    let valid = match TotpService::verify_once(&s.pool, uid, &secret, &body.code, &email).await {
+        Ok(v) => v,
+        Err(e) => return crate::api::internal_error(e),
+    };
+    if !valid {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid code"})),
         )
             .into_response();
     }
-    super::ratelimit::reset(&rl_key);
+    super::ratelimit::reset(&s.pool, &rl_key).await;
 
     let (plain, hashes) = match BackupCodes::generate() {
         Ok(t) => t,
@@ -310,15 +306,22 @@ pub async fn disable(
 
     // Require a valid current code to disable, so a hijacked session can't drop 2FA
     // (and throttle the attempts, so it can't guess one either).
-    let rl_key = match throttle(uid) {
+    let rl_key = match throttle(&s, uid).await {
         Ok(k) => k,
         Err(r) => return r,
     };
     let aad_version: i16 = row.get("totp_secret_aad_version");
-    let valid = sealed
-        .and_then(|b| crate::auth::totp::open_seed(&s.crypto, uid, &b, aad_version).ok())
-        .map(|secret| TotpService::verify_once(uid, &secret, &body.code, &email))
-        .unwrap_or(false);
+    let secret =
+        sealed.and_then(|b| crate::auth::totp::open_seed(&s.crypto, uid, &b, aad_version).ok());
+    let valid = match secret {
+        Some(secret) => {
+            match TotpService::verify_once(&s.pool, uid, &secret, &body.code, &email).await {
+                Ok(v) => v,
+                Err(e) => return crate::api::internal_error(e),
+            }
+        }
+        None => false,
+    };
     if !valid {
         return (
             StatusCode::FORBIDDEN,
@@ -326,7 +329,7 @@ pub async fn disable(
         )
             .into_response();
     }
-    super::ratelimit::reset(&rl_key);
+    super::ratelimit::reset(&s.pool, &rl_key).await;
 
     if let Err(e) = sqlx::query(
         "UPDATE users SET totp_secret_encrypted = NULL, totp_enrolled_at = NULL, backup_codes_hash = NULL WHERE id = $1",

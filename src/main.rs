@@ -197,6 +197,8 @@ async fn main() -> Result<()> {
                 agents,
             },
         ));
+        // Sign-in throttle rows are shared by every instance; drop the stale ones.
+        api::native::ratelimit::spawn_purge(pool.clone());
         app = app.merge(api::native::native_router(native_state));
         tracing::info!("native API mounted at /api/v1/");
     } else if cfg.dev_root_token.is_some() {

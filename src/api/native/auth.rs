@@ -35,13 +35,8 @@ pub async fn login(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let rl_key = format!("login:{}:{}", body.provider, identifier);
-    if let Err(retry) = super::ratelimit::check_and_record(&rl_key) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", retry.to_string())],
-            Json(json!({"error": "too many attempts; try again later"})),
-        )
-            .into_response();
+    if let Err(r) = super::ratelimit::gate(&s.pool, &rl_key).await {
+        return r;
     }
 
     let user = match s
@@ -80,7 +75,7 @@ pub async fn login(
         // The whole login succeeded — clear the throttle for this identifier. Not
         // before: clearing it once the password matched would leave the second
         // factor open to unlimited guessing by anyone who has the password.
-        TotpOutcome::Ok => super::ratelimit::reset(&rl_key),
+        TotpOutcome::Ok => super::ratelimit::reset(&s.pool, &rl_key).await,
         TotpOutcome::Required => {
             return (StatusCode::UNAUTHORIZED, Json(json!({
                 "error": "totp_required",
@@ -198,8 +193,10 @@ async fn enforce_totp(
             .ok()
     });
     if let Some(secret) = secret {
-        if crate::auth::TotpService::verify_once(user_id, &secret, &code, email) {
-            return TotpOutcome::Ok;
+        match crate::auth::TotpService::verify_once(&s.pool, user_id, &secret, &code, email).await {
+            Ok(true) => return TotpOutcome::Ok,
+            Ok(false) => {}
+            Err(e) => return TotpOutcome::Error(e.to_string()),
         }
     }
 
@@ -313,13 +310,8 @@ pub async fn register(
 
     // Throttle registration attempts by email to limit abuse of the endpoint.
     let rl_key = format!("register:{}", body.email);
-    if let Err(retry) = super::ratelimit::check_and_record(&rl_key) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", retry.to_string())],
-            Json(json!({"error": "too many attempts; try again later"})),
-        )
-            .into_response();
+    if let Err(r) = super::ratelimit::gate(&s.pool, &rl_key).await {
+        return r;
     }
 
     let hash = match crate::auth::apikey::ApiKeyService::hash(&body.password) {

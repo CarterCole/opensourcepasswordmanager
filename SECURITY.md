@@ -40,9 +40,10 @@ These are documented so operators can make informed decisions:
   exercised by the server-side test suite — validate them end-to-end in a
   browser before relying on passkeys in production. Passkey ceremony state is
   held in-memory, so it is single-instance for now.
-- **Rate limiting is per-instance and in-memory.** The built-in auth throttle
-  does not coordinate across replicas; for multi-instance deployments add a
-  shared limiter or a WAF / reverse proxy.
+- **Sign-in throttling is per account, not per source address.** The built-in
+  throttle (shared by all replicas through Postgres) limits guesses against one
+  login identifier; it does not stop one client spraying many accounts. Put a WAF
+  or reverse proxy with per-IP limits in front for that.
 - **API key `scopes` are not enforced.** Only the key's role grants access.
 - **OpenID Connect links accounts by verified email.** The first time someone signs in
   through the provider, a verified email that matches an existing user (an owner
@@ -97,6 +98,12 @@ These are documented so operators can make informed decisions:
 
 ## Recently hardened
 
+- **The sign-in throttle and TOTP replay record are shared by every replica.** Both
+  were kept in each server's memory, so behind a load balancer every replica gave an
+  attacker a fresh budget of password and 2FA guesses, and a TOTP code used on one
+  replica could be used again on another. They now live in Postgres
+  (`auth_throttle`, `users.totp_last_step`), each attempt is one atomic statement
+  using the database's clock, and expired throttle rows are purged every minute.
 - **Ciphertext is bound to its secret.** Someone who could write to the database
   could copy one secret's encrypted value, its nonce and its data key into another
   secret's row (or move a secret's row to another path), and the server would serve
@@ -115,7 +122,8 @@ These are documented so operators can make informed decisions:
   `owner`.
 - **A TOTP code works once.** A code that has signed a user in (or confirmed or
   disabled 2FA) is refused if presented again, as is any older code (RFC 6238
-  §5.2). Like the throttle, this is tracked per instance.
+  §5.2). The newest step used is stored with the user, so this holds across
+  replicas too (see below).
 - **A list-only token can no longer read metadata.** The policy gate took any query
   containing `list=true` (such as `?xlist=true`) for a listing, which the handler
   then served as a metadata read.
