@@ -290,12 +290,20 @@ async fn resolve_user(
         None => return Err(Resolve::Refused("no_account")),
     };
 
-    let existing =
-        sqlx::query("SELECT id, org_id, email, is_active FROM users WHERE lower(email) = $1")
-            .bind(&email)
-            .fetch_optional(pool)
-            .await?;
-    if let Some(r) = existing {
+    // Addresses are compared without regard to case on both sides. Two accounts whose
+    // addresses differ only in case cannot be told apart this way, so neither is
+    // picked: linking one of them at random could hand over the wrong account.
+    let mut matches = sqlx::query(
+        "SELECT id, org_id, email, is_active FROM users WHERE lower(email) = lower($1) LIMIT 2",
+    )
+    .bind(&email)
+    .fetch_all(pool)
+    .await?;
+    if matches.len() > 1 {
+        tracing::warn!("OpenID Connect login refused: more than one account matches {email:?}");
+        return Err(Resolve::Refused("ambiguous_account"));
+    }
+    if let Some(r) = matches.pop() {
         if !r.get::<bool, _>("is_active") {
             return Err(Resolve::Refused("denied"));
         }

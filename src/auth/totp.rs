@@ -8,6 +8,7 @@
 use anyhow::{anyhow, Result};
 use rand::RngCore;
 use totp_rs::{Algorithm, Secret, TOTP};
+use uuid::Uuid;
 
 /// Period (seconds) and allowed skew (steps) for verification.
 const STEP: u64 = 30;
@@ -54,11 +55,78 @@ impl TotpService {
     }
 
     /// Verify a 6-digit code against the secret, allowing ±1 time step of skew.
+    ///
+    /// This alone lets a code be used again for as long as it is valid (up to 90
+    /// seconds); sign-ins and other checks for a known user go through
+    /// [`TotpService::verify_once`] instead.
     pub fn verify(secret_b32: &str, code: &str, account: &str) -> bool {
+        Self::matching_step(secret_b32, code, account).is_some()
+    }
+
+    /// Like [`TotpService::verify`], but each time step is accepted at most once per
+    /// `user` (RFC 6238 §5.2): a code someone has watched being typed, or caught in
+    /// a log, cannot be used again, and neither can an older one once a newer one
+    /// has been. The record is in memory, so it is per instance, like the throttle.
+    pub fn verify_once(user: Uuid, secret_b32: &str, code: &str, account: &str) -> bool {
+        match Self::matching_step(secret_b32, code, account) {
+            Some(step) => used_steps::claim(user, step),
+            None => false,
+        }
+    }
+
+    /// The time step (Unix time / [`STEP`]) whose code `code` is, within the allowed
+    /// skew of now; `None` if it matches none of them.
+    fn matching_step(secret_b32: &str, code: &str, account: &str) -> Option<u64> {
         let code = code.trim();
-        match Self::totp(secret_b32, account) {
-            Ok(t) => t.check_current(code).unwrap_or(false),
-            Err(_) => false,
+        if code.len() != DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let t = Self::totp(secret_b32, account).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            / STEP;
+        let skew = u64::from(SKEW);
+        // Check every candidate, so the time taken does not say which one matched.
+        let mut found = None;
+        for step in now.saturating_sub(skew)..=now + skew {
+            if super::constant_time_eq(t.generate(step * STEP).as_bytes(), code.as_bytes()) {
+                found = Some(step);
+            }
+        }
+        found
+    }
+}
+
+/// The newest time step each user has signed in with.
+mod used_steps {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use uuid::Uuid;
+
+    /// Beyond this many users, records too old to matter are dropped.
+    const MAX_USERS: usize = 10_000;
+
+    fn store() -> &'static Mutex<HashMap<Uuid, u64>> {
+        static S: OnceLock<Mutex<HashMap<Uuid, u64>>> = OnceLock::new();
+        S.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Record `step` as used by `user`; false if it (or a later one) already was.
+    pub(super) fn claim(user: Uuid, step: u64) -> bool {
+        let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_USERS {
+            // A step more than the skew behind this one can never match again.
+            let horizon = step.saturating_sub(2 * u64::from(super::SKEW) + 1);
+            map.retain(|_, s| *s >= horizon);
+        }
+        match map.get(&user) {
+            Some(last) if *last >= step => false,
+            _ => {
+                map.insert(user, step);
+                true
+            }
         }
     }
 }
@@ -119,6 +187,34 @@ mod tests {
         .unwrap();
         let code = t.generate_current().unwrap();
         assert!(TotpService::verify(&secret, &code, "me"));
+    }
+
+    #[test]
+    fn verify_once_refuses_a_replayed_code() {
+        let secret = TotpService::generate_secret();
+        let bytes = Secret::Encoded(secret.clone()).to_bytes().unwrap();
+        let t = TOTP::new(
+            Algorithm::SHA1,
+            DIGITS,
+            SKEW,
+            STEP,
+            bytes,
+            None,
+            "me".into(),
+        )
+        .unwrap();
+        let now = t.generate_current().unwrap();
+        let earlier = t.generate(t.next_step_current().unwrap() - 2 * STEP);
+        let (alice, bob) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(TotpService::verify_once(alice, &secret, &now, "me"));
+        assert!(
+            !TotpService::verify_once(alice, &secret, &now, "me"),
+            "replay"
+        );
+        // An older code is no good once a newer one has been used...
+        assert!(!TotpService::verify_once(alice, &secret, &earlier, "me"));
+        // ...but someone else's use does not spend it.
+        assert!(TotpService::verify_once(bob, &secret, &now, "me"));
     }
 
     #[test]

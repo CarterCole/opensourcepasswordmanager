@@ -12,6 +12,9 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use uuid::Uuid;
 
+/// Length of an AES-GCM nonce, in bytes.
+const NONCE_LEN: usize = 12;
+
 pub struct CryptoEngine {
     kek_id: Uuid,
     kek: [u8; 32],
@@ -110,14 +113,25 @@ impl CryptoEngine {
         data_nonce: &[u8],
         encrypted_dek_blob: &[u8],
     ) -> Result<Vec<u8>> {
-        if encrypted_dek_blob.len() < 12 {
+        // `Nonce::from_slice` and `Key::from_slice` panic on the wrong length, and these
+        // bytes come from the database: a damaged row must be an error, not a crash.
+        if encrypted_dek_blob.len() < NONCE_LEN {
             bail!("encrypted_dek_blob too short");
         }
-        let (kek_nonce_bytes, wrapped_dek) = encrypted_dek_blob.split_at(12);
+        if data_nonce.len() != NONCE_LEN {
+            bail!(
+                "stored nonce is {} bytes, expected {NONCE_LEN}",
+                data_nonce.len()
+            );
+        }
+        let (kek_nonce_bytes, wrapped_dek) = encrypted_dek_blob.split_at(NONCE_LEN);
 
         let dek_bytes = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.kek))
             .decrypt(Nonce::from_slice(kek_nonce_bytes), wrapped_dek)
             .map_err(|_| anyhow::anyhow!("failed to unwrap DEK — wrong key or corrupted data"))?;
+        if dek_bytes.len() != 32 {
+            bail!("unwrapped DEK is {} bytes, expected 32", dek_bytes.len());
+        }
 
         Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&dek_bytes))
             .decrypt(Nonce::from_slice(data_nonce), ciphertext)
@@ -139,10 +153,10 @@ impl CryptoEngine {
 
     /// Inverse of [`seal`]. Input is `[12-byte nonce][ciphertext]`.
     pub fn open(&self, blob: &[u8]) -> Result<Vec<u8>> {
-        if blob.len() < 12 {
+        if blob.len() < NONCE_LEN {
             bail!("sealed blob too short");
         }
-        let (nonce, ciphertext) = blob.split_at(12);
+        let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
         Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.kek))
             .decrypt(Nonce::from_slice(nonce), ciphertext)
             .map_err(|_| {
@@ -223,6 +237,26 @@ mod tests {
             result.is_err(),
             "tampered ciphertext should fail to decrypt"
         );
+    }
+
+    #[test]
+    fn damaged_lengths_are_errors_not_panics() {
+        let e = test_engine();
+        let ct = e.encrypt(b"hello").unwrap();
+        assert!(e
+            .decrypt(&ct.ciphertext, &ct.nonce[..11], &ct.encrypted_dek)
+            .is_err());
+        assert!(e.decrypt(&ct.ciphertext, &[], &ct.encrypted_dek).is_err());
+        assert!(e
+            .decrypt(&ct.ciphertext, &ct.nonce, &ct.encrypted_dek[..5])
+            .is_err());
+        // A wrapped "DEK" of the wrong size that still authenticates under the KEK.
+        let mut short_dek = ct.encrypted_dek[..NONCE_LEN].to_vec();
+        let wrapped = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&e.kek))
+            .encrypt(Nonce::from_slice(&short_dek), &[7u8; 16][..])
+            .unwrap();
+        short_dek.extend_from_slice(&wrapped);
+        assert!(e.decrypt(&ct.ciphertext, &ct.nonce, &short_dek).is_err());
     }
 
     #[test]

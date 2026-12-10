@@ -54,7 +54,18 @@ pub fn is_root(policies: &[String]) -> bool {
 /// child could then do nothing the parent cannot. Anything unclear is refused.
 pub fn can_delegate(parent: &[String], requested: &str) -> bool {
     let wanted = requested.trim();
-    if is_root(parent) || parent.iter().any(|p| p.trim() == wanted) {
+    if parent.iter().any(|p| p.trim() == wanted) {
+        return true;
+    }
+    // `owner` is more than a path policy: the native API reads a token's policies as
+    // its roles, and only an owner may grant or take away the owner role or manage
+    // owner keys. Every root-equivalent token may otherwise delegate anything, so
+    // without this an `admin` (or a `root` child an admin made) could mint itself
+    // an `owner` token.
+    if wanted == "owner" {
+        return false;
+    }
+    if is_root(parent) {
         return true;
     }
     match wanted {
@@ -244,6 +255,19 @@ mod tests {
             }
         }
         assert!(!can_delegate(&[], "deny"));
+    }
+
+    #[test]
+    fn only_an_owner_can_delegate_owner() {
+        assert!(can_delegate(&["owner".into()], "owner"));
+        for parent in ["admin", "root", "sudo", "developer"] {
+            assert!(!can_delegate(&[parent.into()], "owner"), "{parent}");
+            assert!(!can_delegate(&[parent.into()], " owner "), "{parent}");
+        }
+        // Admins may still hand on every other policy, their own included.
+        assert!(can_delegate(&["admin".into()], "admin"));
+        assert!(can_delegate(&["admin".into()], "root"));
+        assert!(can_delegate(&["admin".into()], "destroy secret/*"));
     }
 
     #[test]

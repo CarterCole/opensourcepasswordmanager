@@ -57,6 +57,7 @@ fn name_to_path_name(full_name: &str) -> (String, String) {
 }
 
 fn aws_error(status: StatusCode, type_name: &str, message: &str) -> Response {
+    let message = crate::api::client_message(status, message);
     (
         status,
         Json(json!({ "__type": type_name, "message": message })),

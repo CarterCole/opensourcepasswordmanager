@@ -36,6 +36,7 @@ fn cf_ok_with_info(result: Value, count: usize) -> Response {
 }
 
 fn cf_error(status: StatusCode, code: u32, message: &str) -> Response {
+    let message = crate::api::client_message(status, message);
     (
         status,
         Json(json!({

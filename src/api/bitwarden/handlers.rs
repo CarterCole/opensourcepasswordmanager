@@ -64,17 +64,27 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenRequest>
             ),
             Err(_) => return invalid(),
         }
-    } else if state.dev_root_token.as_deref() == Some(client_secret) {
+    } else if state.dev_root_token.as_deref().is_some_and(|root| {
+        crate::auth::constant_time_eq(root.as_bytes(), client_secret.as_bytes())
+    }) {
         (Uuid::new_v4(), state.default_org_id, vec!["owner".into()])
     } else {
         return invalid();
     };
 
     // Issue a real JWT so protected routes can validate it
-    let access_token = state
+    // If signing fails, say so: a made-up token would look like success and then be
+    // refused everywhere.
+    let access_token = match state
         .sessions
         .issue(subject, org_id, &client_id, roles, true, 3600)
-        .unwrap_or_else(|_| Uuid::new_v4().to_string());
+    {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("bitwarden token: could not sign a session: {e}");
+            return bw_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
 
     (
         StatusCode::OK,
@@ -361,6 +371,7 @@ fn bw_forbidden() -> Response {
 }
 
 fn bw_error(status: StatusCode, message: &str) -> Response {
+    let message = crate::api::client_message(status, message);
     (
         status,
         Json(json!({ "object": "error", "code": status.as_u16(), "message": message })),

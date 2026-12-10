@@ -53,8 +53,6 @@ These are documented so operators can make informed decisions:
   is no API to read it.
 - **Ciphertext is not bound to its secret.** Someone who can write to the database
   can move one secret's encrypted rows under another secret's name.
-- **Internal error text reaches clients.** Some 500 responses include the database
-  error message.
 - **The Compose file runs the server as the PostgreSQL superuser** (`POSTGRES_USER`).
   Create a separate, unprivileged role for production.
 - **One open dependency advisory in the build:** RUSTSEC-2026-0459 (the SQLite C
@@ -71,6 +69,28 @@ These are documented so operators can make informed decisions:
   key (or the dev token) and works as a bearer credential; use TLS.
 
 ## Recently hardened
+
+- **An `admin` can no longer mint an `owner` token.** `auth/token/create` let any
+  root-equivalent token (`admin`, `root`, `sudo`) create a child holding `owner`, and
+  the admin API accepted it as an owner: an admin could then grant itself the owner
+  role, deactivate owners or revoke owner keys. Only an `owner` may now delegate
+  `owner`.
+- **A TOTP code works once.** A code that has signed a user in (or confirmed or
+  disabled 2FA) is refused if presented again, as is any older code (RFC 6238
+  §5.2). Like the throttle, this is tracked per instance.
+- **A list-only token can no longer read metadata.** The policy gate took any query
+  containing `list=true` (such as `?xlist=true`) for a listing, which the handler
+  then served as a metadata read.
+- **OpenID Connect matches stored addresses regardless of case.** An account saved
+  as `Ada@Example.com` was not found, so with auto-provisioning on a second account
+  was made for the same person. Two accounts whose addresses differ only in case are
+  now refused (`ambiguous_account`) rather than one being picked.
+- **Internal error text no longer reaches clients.** 5xx responses on every API say
+  only "internal error"; the detail (database messages included) goes to the log.
+- Also: a damaged nonce or key row is an error instead of crashing the request; the
+  dev root token is compared in constant time; a failure to sign a Bitwarden access
+  token returns 500 instead of a made-up token; and a Vault write to a path with no
+  name (`/secret/data//`) is refused instead of creating a secret no listing shows.
 
 - **Only an owner can revoke an owner API key.** Up to 0.2.6 an `admin` could.
 - **Other sites can no longer drive the API from a browser.** Every response used to

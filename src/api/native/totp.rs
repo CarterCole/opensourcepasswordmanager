@@ -91,11 +91,7 @@ pub async fn status(
             Json(json!({"error": "user not found"})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::api::internal_error(e),
     }
 }
 
@@ -123,13 +119,7 @@ pub async fn enroll(
             )
                 .into_response()
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
     let email: String = row.get("email");
     if row
@@ -148,13 +138,7 @@ pub async fn enroll(
     let secret = TotpService::generate_secret();
     let sealed = match s.crypto.seal(secret.as_bytes()) {
         Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
 
     // Store the (not-yet-active) sealed secret.
@@ -166,22 +150,12 @@ pub async fn enroll(
     .execute(&s.pool)
     .await
     {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response();
+        return crate::api::internal_error(e);
     }
 
     let uri = match TotpService::provisioning_uri(&secret, &email) {
         Ok(u) => u,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
     let qr = TotpService::qr_base64(&secret, &email).ok();
 
@@ -219,13 +193,7 @@ pub async fn verify(
             )
                 .into_response()
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
     let email: String = row.get("email");
     let sealed: Option<Vec<u8>> = row.try_get("totp_secret_encrypted").ok().flatten();
@@ -256,7 +224,7 @@ pub async fn verify(
         Ok(k) => k,
         Err(r) => return r,
     };
-    if !TotpService::verify(&secret, &body.code, &email) {
+    if !TotpService::verify_once(uid, &secret, &body.code, &email) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid code"})),
@@ -267,13 +235,7 @@ pub async fn verify(
 
     let (plain, hashes) = match BackupCodes::generate() {
         Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
     let hashes_json = serde_json::to_value(&hashes).unwrap_or(json!([]));
 
@@ -285,11 +247,7 @@ pub async fn verify(
     .execute(&s.pool)
     .await
     {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response();
+        return crate::api::internal_error(e);
     }
 
     totp_event(&s, &claims, uid, "totp.enable").await;
@@ -331,13 +289,7 @@ pub async fn disable(
             )
                 .into_response()
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return crate::api::internal_error(e),
     };
     if row
         .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("totp_enrolled_at")
@@ -363,7 +315,7 @@ pub async fn disable(
     let valid = sealed
         .and_then(|b| s.crypto.open(&b).ok())
         .and_then(|b| String::from_utf8(b).ok())
-        .map(|secret| TotpService::verify(&secret, &body.code, &email))
+        .map(|secret| TotpService::verify_once(uid, &secret, &body.code, &email))
         .unwrap_or(false);
     if !valid {
         return (
@@ -377,7 +329,7 @@ pub async fn disable(
     if let Err(e) = sqlx::query(
         "UPDATE users SET totp_secret_encrypted = NULL, totp_enrolled_at = NULL, backup_codes_hash = NULL WHERE id = $1",
     ).bind(uid).execute(&s.pool).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
+        return crate::api::internal_error(e);
     }
     totp_event(&s, &claims, uid, "totp.disable").await;
     StatusCode::NO_CONTENT.into_response()

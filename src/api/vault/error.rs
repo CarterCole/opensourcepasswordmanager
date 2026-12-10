@@ -14,6 +14,8 @@ impl VaultError {
         }
     }
     pub fn resp(status: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+        let msg = msg.into();
+        let msg = crate::api::client_message(status, &msg);
         (status, Json(Self::new(msg))).into_response()
     }
     pub fn not_found() -> axum::response::Response {

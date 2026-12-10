@@ -113,13 +113,13 @@ async fn second_factor_guessing_is_throttled() {
                 .into_iter()
                 .find(|c| !TotpService::verify(&secret, c, &email))
                 .unwrap();
-            (id, wrong)
+            (id, wrong, secret)
         }
     };
 
     // 1. Login: the right password does not buy unlimited tries at the code.
     let email = format!("totp-{}@example.com", Uuid::new_v4().simple());
-    let (_id, wrong) = enrolled_user(email.clone()).await;
+    let (_id, wrong, _) = enrolled_user(email.clone()).await;
     let attempt = |code: &'static str| {
         json_req(
             "POST",
@@ -138,7 +138,7 @@ async fn second_factor_guessing_is_throttled() {
 
     // 2. Signed in: a session cannot guess its way to switching 2FA off.
     let email = format!("totp-{}@example.com", Uuid::new_v4().simple());
-    let (id, wrong) = enrolled_user(email.clone()).await;
+    let (id, wrong, _) = enrolled_user(email.clone()).await;
     let session = sessions.issue(id, org, &email, vec![], true, 600).unwrap();
     let disable = || {
         json_req(
@@ -161,6 +161,36 @@ async fn second_factor_guessing_is_throttled() {
             .await
             .unwrap();
     assert!(still_on, "2FA must still be enabled");
+
+    // 3. A code that signed someone in cannot sign anyone in again.
+    let email = format!("totp-{}@example.com", Uuid::new_v4().simple());
+    let (_id, _, secret) = enrolled_user(email.clone()).await;
+    let bytes = totp_rs::Secret::Encoded(secret).to_bytes().unwrap();
+    let code = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        bytes,
+        None,
+        email.clone(),
+    )
+    .unwrap()
+    .generate_current()
+    .unwrap();
+    let login = || {
+        json_req(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            json!({"provider": "email", "email": email, "password": "correct horse", "totp": code}),
+        )
+    };
+    let (status, body) = call(&app, login()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, login()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "invalid_totp");
 
     sqlx::query("DELETE FROM users WHERE email LIKE 'totp-%@example.com'")
         .execute(&pool)
