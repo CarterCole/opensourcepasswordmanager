@@ -1,8 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Fingerprint, Plus, Trash2, X, Copy, Loader2, AlertCircle } from 'lucide-react'
+import { Fingerprint, Plus, Trash2, X, Copy, Loader2 } from 'lucide-react'
 import {
-  ApiError,
   createApiKey,
   currentUser,
   listApiKeys,
@@ -13,6 +12,8 @@ import {
 } from '../api/client'
 import { Badge } from '../components/Badge'
 import { EmptyState } from '../components/EmptyState'
+import { LoadProblem } from '../components/LoadProblem'
+import { errorText } from '../api/errors'
 import { useToast } from '../components/Toast'
 
 const ROLES: { value: KeyRole; label: string }[] = [
@@ -35,34 +36,6 @@ const INPUT =
 
 const PRIMARY_BUTTON =
   'flex items-center gap-1.5 bg-accent hover:bg-accent/90 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg px-3 py-1.5 text-xs font-medium transition-colors'
-
-function errorText(err: Error): string {
-  return err instanceof ApiError ? err.detail : err.message
-}
-
-/** Why the key list cannot be shown, in terms of what to do about it. */
-function loadProblem(err: Error): { title: string; body: string } {
-  const status = err instanceof ApiError ? err.status : 0
-  if (status === 401) {
-    return {
-      title: 'This sign-in cannot manage API keys',
-      body: 'Log out, then sign in with an owner or admin account or API key. The dev root token and namespace tokens are not accepted here, and an expired session has to sign in again.',
-    }
-  }
-  if (status === 403) {
-    return {
-      title: 'Admin role required',
-      body: 'Only owners and admins can view, create or revoke API keys.',
-    }
-  }
-  if (status === 404) {
-    return {
-      title: 'API keys are not available on this server',
-      body: 'Key management needs the PostgreSQL backend. In SQLite mode, authenticate with SECRETD_DEV_ROOT_TOKEN.',
-    }
-  }
-  return { title: 'Could not load API keys', body: errorText(err) }
-}
 
 function CreateKeyForm({
   canCreateOwner,
@@ -238,7 +211,6 @@ export default function ApiKeys() {
   }
 
   const isOwner = me.data?.roles.includes('owner') ?? false
-  const problem = keys.error ? loadProblem(keys.error) : null
   const rows = keys.data ?? []
 
   return (
@@ -274,14 +246,8 @@ export default function ApiKeys() {
             <Loader2 size={16} className="animate-spin" />
             Loading API keys…
           </div>
-        ) : problem ? (
-          <div className="flex items-start gap-3 bg-surface border border-border rounded-xl p-5">
-            <AlertCircle size={16} className="text-warn flex-shrink-0 mt-0.5" />
-            <div>
-              <p className="text-sm font-medium text-txt">{problem.title}</p>
-              <p className="text-xs text-muted mt-1">{problem.body}</p>
-            </div>
-          </div>
+        ) : keys.error ? (
+          <LoadProblem error={keys.error} subject="API keys" />
         ) : rows.length === 0 ? (
           <EmptyState
             icon={Fingerprint}

@@ -142,10 +142,11 @@ pub async fn authenticate_token(state: &VaultState, token: &str) -> Option<Vault
     // JWT child token (issued by /auth/token/create or human login) — the token's
     // roles/policies claim governs what it can do. No roles means no access.
     if let Ok(jwt) = state.sessions.validate(token) {
-        // A deactivated user's sessions, and tokens made by them or by a revoked API
-        // key, stop working at once rather than when they expire.
+        // A deactivated user's sessions, tokens made by them or by a revoked API key,
+        // and sessions cut off by a folder-grant change stop working at once rather
+        // than when they expire.
         if let Some(ref pool) = state.pg_pool {
-            if !crate::auth::session::subject_is_live(pool, &jwt.sub).await {
+            if !crate::auth::session::subject_is_live(pool, &jwt.sub, jwt.iat).await {
                 return None;
             }
         }
@@ -280,17 +281,24 @@ pub async fn cookie_logout(headers: HeaderMap) -> Response {
 /// seeing them needs read access to everything. Other `sys/*` and `auth/*`
 /// routes are not gated, and `token/create` separately restricts delegated
 /// policies to a subset.
-pub async fn enforce_policy(req: Request, next: Next) -> Response {
+pub async fn enforce_policy(State(state): State<VaultState>, req: Request, next: Next) -> Response {
     use crate::auth::policy::{allows, covers_default, is_root, Capability};
 
     let Some(claims) = req.extensions().get::<VaultClaims>().cloned() else {
         return crate::api::vault::error::VaultError::resp(StatusCode::FORBIDDEN, "invalid token");
     };
     if claims.policies.is_empty() {
-        return crate::api::vault::error::VaultError::resp(
-            StatusCode::FORBIDDEN,
+        let (mount, rest) = mount_and_rest(req.uri().path());
+        return refuse(
+            &state,
+            &claims,
+            &mount,
+            &rest,
+            "",
+            "no_roles",
             "permission denied: token has no roles",
-        );
+        )
+        .await;
     }
 
     // The router answers HEAD with the GET handler, so it is gated as one.
@@ -305,6 +313,7 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
         url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "list" && v == "true")
     });
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut attempt: Option<SecretAttempt> = None;
 
     if segs.starts_with(&["sys", "namespaces"]) {
         let allowed = if method == "GET" {
@@ -345,16 +354,195 @@ pub async fn enforce_policy(req: Request, next: Next) -> Response {
         };
 
         if let Some(cap) = cap {
-            if !allows(&claims.policies, &target, cap) {
-                return crate::api::vault::error::VaultError::resp(
-                    StatusCode::FORBIDDEN,
-                    "permission denied: token policy does not allow this operation",
-                );
+            if !personal_scope_ok(&claims, &target) {
+                return refuse(
+                    &state,
+                    &claims,
+                    mount,
+                    &rest,
+                    cap.name(),
+                    "personal_scope",
+                    "permission denied: personal secrets belong to their owner",
+                )
+                .await;
             }
+            if !allows(&claims.policies, &target, cap) {
+                return refuse(
+                    &state,
+                    &claims,
+                    mount,
+                    &rest,
+                    cap.name(),
+                    "policy",
+                    "permission denied: token policy does not allow this operation",
+                )
+                .await;
+            }
+            attempt = Some(SecretAttempt {
+                mount: mount.to_string(),
+                rest: rest.clone(),
+                operation: format!("{method} {op}"),
+            });
         }
     }
 
-    next.run(req).await
+    let response = next.run(req).await;
+    // The operation ran and failed: a failed read, a bad request, a server error. A
+    // refusal never gets here, so each attempt is logged once.
+    if let Some(attempt) = attempt {
+        let status = response.status();
+        if (status.is_client_error() || status.is_server_error())
+            && crate::config::audit_settings().failures
+        {
+            state
+                .audit(
+                    &claims,
+                    "secret.failed",
+                    "secret",
+                    None,
+                    &attempt.rest,
+                    json!({
+                        "mount": attempt.mount,
+                        "operation": attempt.operation,
+                        "status": status.as_u16(),
+                    }),
+                )
+                .await;
+        }
+    }
+    response
+}
+
+/// A secret operation that passed the policy check and went on to run.
+struct SecretAttempt {
+    mount: String,
+    rest: String,
+    operation: String,
+}
+
+/// The mount (first path segment) and the path below its operation (`secret/data/a/b`
+/// gives `secret`, `a/b`). Empty for a path too short to name either.
+fn mount_and_rest(path: &str) -> (String, String) {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mount = segs.first().copied().unwrap_or("").to_string();
+    let rest = segs.get(2..).map(|s| s.join("/")).unwrap_or_default();
+    (mount, rest)
+}
+
+/// Answer a refused secret access with 403 and record it as `secret.denied`, unless
+/// the audit settings turn denials off. `capability` is empty when none applies.
+async fn refuse(
+    state: &VaultState,
+    claims: &VaultClaims,
+    mount: &str,
+    rest: &str,
+    capability: &str,
+    reason: &str,
+    message: &str,
+) -> Response {
+    if crate::config::audit_settings().denials {
+        state
+            .audit(
+                claims,
+                "secret.denied",
+                "secret",
+                None,
+                rest,
+                json!({
+                    "mount": mount,
+                    "capability": capability,
+                    "reason": reason,
+                }),
+            )
+            .await;
+    }
+    crate::api::vault::error::VaultError::resp(StatusCode::FORBIDDEN, message)
+}
+
+/// The personal scope belongs to one person. Only that person's own sign-in, or a
+/// token they made, reaches `secret/personal/<their id>/…`: owners and admins are
+/// not exempt. The dev root token (no user, root policy) is the one exception.
+fn personal_scope_ok(claims: &VaultClaims, target: &str) -> bool {
+    use crate::auth::grants::PERSONAL_ROOT;
+
+    let tail = if target == PERSONAL_ROOT {
+        ""
+    } else {
+        match target.strip_prefix(&format!("{PERSONAL_ROOT}/")) {
+            Some(tail) => tail,
+            None => return true,
+        }
+    };
+    if claims.actor_type == "root" {
+        return true;
+    }
+    let owner = tail.split('/').next().unwrap_or("");
+    claims.user_id.is_some_and(|uid| uid.to_string() == owner)
+}
+
+#[cfg(test)]
+mod personal_scope_tests {
+    use super::*;
+
+    fn claims(user: Option<Uuid>, policies: &[&str]) -> VaultClaims {
+        VaultClaims {
+            token: String::new(),
+            org_id: Uuid::nil(),
+            user_id: user,
+            api_key: None,
+            token_ns: String::new(),
+            namespace: String::new(),
+            policies: policies.iter().map(|p| p.to_string()).collect(),
+            expires_at: None,
+            actor_type: "token",
+        }
+    }
+
+    fn root() -> VaultClaims {
+        VaultClaims {
+            actor_type: "root",
+            ..claims(None, &["root"])
+        }
+    }
+
+    #[test]
+    fn only_the_owner_reaches_their_personal_scope() {
+        let me = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mine = format!("secret/personal/{me}/db");
+        let theirs = format!("secret/personal/{other}/db");
+        // Even an org owner is refused someone else's personal secrets.
+        let owner = claims(Some(me), &["owner"]);
+        assert!(personal_scope_ok(&owner, &mine));
+        assert!(!personal_scope_ok(&owner, &theirs));
+        assert!(!personal_scope_ok(
+            &claims(Some(me), &["owner"]),
+            "secret/personal"
+        ));
+        assert!(!personal_scope_ok(
+            &claims(Some(other), &["owner"]),
+            &format!("secret/personal/{me}")
+        ));
+    }
+
+    #[test]
+    fn api_keys_and_the_root_token_are_handled_apart() {
+        let me = Uuid::new_v4();
+        let path = format!("secret/personal/{me}/db");
+        // An API key has no user, so it never reaches a personal scope, even as owner.
+        let key = VaultClaims {
+            actor_type: "api_key",
+            ..claims(None, &["owner"])
+        };
+        assert!(!personal_scope_ok(&key, &path));
+        // The dev root token is the one exception.
+        assert!(personal_scope_ok(&root(), &path));
+        // Everything outside the personal scope is not this check's business.
+        assert!(personal_scope_ok(
+            &claims(None, &["reader"]),
+            "secret/finance/db"
+        ));
+    }
 }
 
 // ── Namespaces ───────────────────────────────────────────────────────────────
@@ -444,10 +632,16 @@ pub async fn resolve_namespace(
     }
 
     if !ns_allows(&claims.token_ns, &ns) {
-        return crate::api::vault::error::VaultError::resp(
-            StatusCode::FORBIDDEN,
+        return refuse(
+            &state,
+            &claims,
+            "",
+            &ns,
+            "",
+            "namespace",
             "permission denied",
-        );
+        )
+        .await;
     }
     claims.namespace = ns;
     req.extensions_mut().insert(claims);

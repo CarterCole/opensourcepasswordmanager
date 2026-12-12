@@ -25,6 +25,7 @@ use uuid::Uuid;
 use super::audit::{self, Actor, Target};
 use super::router::NativeState;
 use crate::api::vault::auth::{cookie_value, request_is_https, session_cookie};
+use crate::auth::grants;
 use crate::auth::oidc::{random_token, OidcIdentity, OidcProvider};
 
 /// Binds a login to the browser that started it (defeats login CSRF: an attacker
@@ -34,8 +35,9 @@ const FLOW_COOKIE_PATH: &str = "/api/v1/auth/oidc";
 
 /// Session lifetime when roles are managed here (7 days).
 const LOCAL_SESSION_SECS: u32 = 7 * 86400;
-/// Session lifetime when roles come from the provider (12 hours).
-const MAPPED_SESSION_SECS: u32 = 12 * 3600;
+/// Session lifetime when roles come from the provider and it sets no `session_ttl`:
+/// one hour. The org's policy normally sets the length.
+const MAPPED_SESSION_SECS: u32 = 3600;
 
 fn flow_cookie(state: &str, max_age: u32, secure: bool) -> HeaderValue {
     // Lax, not Strict: the provider redirects back with a cross-site navigation.
@@ -147,7 +149,15 @@ pub async fn callback(
     // With a role map, membership at the provider is checked on every login.
     let role_map = &p.config().role_map;
     let mapped = identity.mapped_roles(role_map);
-    if !role_map.is_empty() && mapped.is_empty() {
+    // A member with no mapped role still gets in when one of their groups has folders.
+    let group_granted = match grants::any_group_granted(&s.pool, &identity.groups).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("oidc[{id}]: database error: {e}");
+            return fail("failed", secure);
+        }
+    };
+    if !role_map.is_empty() && mapped.is_empty() && !group_granted {
         tracing::info!(
             "oidc[{id}]: {} refused: no mapped role (provider roles: {:?})",
             identity.subject,
@@ -168,16 +178,42 @@ pub async fn callback(
         }
     };
 
+    // Folder grants: the person's own and their groups'. Without a mapped role and
+    // without a grant, a provider member is not let in.
+    let folder_rules = match grants::grant_rules(&s.pool, org_id, user_id, &identity.groups).await {
+        Ok(rules) => rules,
+        Err(e) => {
+            tracing::error!("oidc[{id}]: database error: {e}");
+            return fail("failed", secure);
+        }
+    };
+    if !role_map.is_empty() && mapped.is_empty() && folder_rules.is_empty() {
+        tracing::info!(
+            "oidc[{id}]: {} refused: no mapped role or grant",
+            identity.subject
+        );
+        return fail("not_member", secure);
+    }
+    // The groups this sign-in carries replace the last ones, so a group the provider
+    // dropped stops counting for folder changes from now on.
+    if let Err(e) = grants::record_groups(&s.pool, user_id, &identity.groups).await {
+        tracing::error!("oidc[{id}]: database error: {e}");
+        return fail("failed", secure);
+    }
+
     // Mapped roles replace local ones and expire sooner, so removing someone at the
     // provider takes effect within hours.
-    let (roles, ttl) = if role_map.is_empty() {
+    let (mut roles, ttl) = if role_map.is_empty() {
         let local = super::auth::fetch_roles(&s.pool, user_id, org_id)
             .await
             .unwrap_or_default();
         (local, LOCAL_SESSION_SECS)
     } else {
-        (mapped, MAPPED_SESSION_SECS)
+        // The org's policy sets the length (the `session_ttl` claim) when it can.
+        (mapped, identity.session_secs.unwrap_or(MAPPED_SESSION_SECS))
     };
+    roles.extend(folder_rules);
+    roles.push(grants::personal_rule(user_id));
     let token = match s
         .sessions
         .issue(user_id, org_id, &email, roles, true, i64::from(ttl))

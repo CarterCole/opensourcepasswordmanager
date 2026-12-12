@@ -297,9 +297,131 @@ async fn administration_is_gated_and_recorded() {
         .iter()
         .all(|(_, _, target)| *target == Some(target_id)));
 
+    read_back(&app, &pool, org, &admin, &tag, admin_id, &admin_email).await;
+
     sqlx::query("DELETE FROM users WHERE email LIKE $1")
         .bind(format!("adm-%-{tag}@example.com"))
         .execute(&pool)
         .await
         .unwrap();
+}
+
+/// `GET /api/v1/audit`: admins read their own organization's log, filtered and paged.
+async fn read_back(
+    app: &Router,
+    pool: &sqlx::PgPool,
+    org: Uuid,
+    admin: &str,
+    tag: &str,
+    admin_id: Uuid,
+    admin_email: &str,
+) {
+    let get = |uri: String, bearer: Option<String>| async move {
+        call(app, "GET", &uri, bearer.as_deref(), json!({})).await
+    };
+    let as_admin = |query: String| get(format!("/api/v1/audit?{query}"), Some(admin.into()));
+
+    // Admin only: not without a credential, and not for a lesser role.
+    let (s, _) = get("/api/v1/audit".into(), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let developer = SessionService::from_secret(JWT_SECRET)
+        .issue(
+            admin_id,
+            org,
+            admin_email,
+            vec!["developer".into()],
+            true,
+            600,
+        )
+        .unwrap();
+    let (s, _) = get("/api/v1/audit".into(), Some(developer)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Rows as the Vault API (mount in the metadata) and the shims (whole path) write
+    // them, and one belonging to another organization.
+    let other: Uuid =
+        sqlx::query_scalar("INSERT INTO organizations (name, slug) VALUES ($1, $1) RETURNING id")
+            .bind(format!("other-{tag}"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    for (org_id, name, metadata, ts) in [
+        (
+            org,
+            format!("/{tag}/db"),
+            json!({"mount": "kv"}),
+            "2001-02-03T04:05:06Z",
+        ),
+        (
+            org,
+            format!("secret/{tag}/api"),
+            json!({}),
+            "2001-02-04T04:05:06Z",
+        ),
+        (
+            other,
+            format!("secret/{tag}/foreign"),
+            json!({}),
+            "2001-02-05T04:05:06Z",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO audit_logs
+                (org_id, actor_id, actor_type, action, resource_type, resource_name, metadata, ts)
+             VALUES ($1, $2, 'token', 'secret.read', 'secret', $3, $4, $5::timestamptz)",
+        )
+        .bind(org_id)
+        .bind(admin_id)
+        .bind(name)
+        .bind(metadata)
+        .bind(ts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let resources = |body: &Value| -> Vec<String> {
+        body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["resource"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let api = format!("secret/{tag}/api");
+    let db = format!("kv/{tag}/db");
+
+    // Newest first, full paths, the actor named, and nothing from the other organization.
+    let (s, body) = as_admin(format!("q={tag}/")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(resources(&body), [api.clone(), db.clone()]);
+    assert_eq!(body["events"][0]["actor"], admin_email);
+    assert_eq!(body["next_before"], Value::Null);
+
+    // Paging walks the same list.
+    let (_, first) = as_admin(format!("q={tag}/&limit=1")).await;
+    assert_eq!(resources(&first), [api.clone()]);
+    let before = first["next_before"].as_i64().unwrap();
+    let (_, second) = as_admin(format!("q={tag}/&limit=1&before={before}")).await;
+    assert_eq!(resources(&second), [db.clone()]);
+    assert_eq!(second["next_before"], Value::Null);
+
+    // Search ignores case and treats wildcards as plain text.
+    let (_, body) = as_admin(format!("q=KV/{}", tag.to_uppercase())).await;
+    assert_eq!(resources(&body), [db.clone()]);
+    let (_, body) = as_admin(format!("q={tag}%25db")).await;
+    assert!(resources(&body).is_empty(), "{body}");
+
+    // `from` is inclusive, `to` exclusive.
+    let (_, body) = as_admin(format!(
+        "q={tag}/&from=2001-02-03T04:05:06Z&to=2001-02-04T04:05:06Z"
+    ))
+    .await;
+    assert_eq!(resources(&body), [db]);
+    let (s, _) = as_admin("from=yesterday".into()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // An entry about a key that recorded no name is shown with the key's name.
+    let (_, body) = as_admin("q=apikey.revoke&limit=500".into()).await;
+    let name = format!("k-{tag}");
+    assert!(resources(&body).contains(&name), "{body}");
 }

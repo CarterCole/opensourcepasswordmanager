@@ -147,7 +147,7 @@ The login page then shows **Sign in with Kith**. Who gets in:
   user links the identity to them. An unverified email never matches.
 - With no matching user, the login is refused, unless `SECRETD_KITH_AUTO_PROVISION` is
   on. Then a user with no roles is created, again only from a verified email, who can
-  reach no secrets until given a role.
+  reach only their own personal scope until given a role or a folder grant.
 - Deactivated users cannot sign in this way, and deactivating a user ends the sessions
   and tokens they already hold.
 
@@ -171,9 +171,12 @@ export SECRETD_KITH_ACR_VALUES="urn:kith:acr:aal2"
 
 secretd then asks for the `groups` scope and reads the ID token's `roles` claim, which a
 hub run with `--policy-org` fills from that org's policy. A login needs at least one
-mapped role. Members are created on first login (no email needed: without a verified one
+mapped role, or membership of a group that has a folder grant (see
+[Folders and personal scope](#access-policies)). Members are created on first login (no email needed: without a verified one
 the account gets a placeholder address), get only the mapped roles, and sign in again
-after 12 hours. Tokens they created with `auth/token/create` end with that session.
+when their session ends: one hour, or the length the provider sets with its
+`session_ttl` claim (whole seconds, 60 to 604800). Tokens they created with
+`auth/token/create` end with that session.
 The mapped roles are enforced as described under [Access policies](#access-policies).
 
 The hub has already checked the passkey, so secretd does not ask for TOTP after it. Issuers
@@ -386,7 +389,20 @@ or the policies it was created with.
 | `"<caps> <path>"`, e.g. `"read,list secret/app/*"` | those capabilities on that path (a trailing `*` matches a prefix) |
 | none, `deny` | nothing |
 
-A user or API key with **no role** can reach no secrets. A user created on first
+**Folders and personal scope.** A *folder grant* gives a user, or a Kith group, some
+capabilities on a path such as `secret/finance/*`. Owners and admins manage grants with
+`PUT /api/v1/folders` (body: `principal_kind` `user` or `group`, `principal`, `path`,
+`capabilities`), list them with `GET /api/v1/folders`, and remove one with
+`DELETE /api/v1/folders/{id}`. A grant is read at sign-in. Any change ends the sessions of
+the people it applies to at once, so they sign in again and get what they now hold. A
+change to a Kith group reaches the people who last signed in with that group; removing
+someone from a group at the hub is seen at their next sign-in. Every person also has a personal
+scope, `secret/personal/<their user id>/…`, which only they can reach, owners and admins
+included. A folder cannot be named `personal` under a mount. The cloud-compatible list
+calls cannot be filtered by folder, so a folder-scoped person cannot use them.
+
+An API key with **no role** can reach no secrets. A person signed in with no role reaches
+only their personal scope. A user created on first
 OpenID Connect login starts this way, unless a
 [role map](#limit-access-to-your-organization) is set: then each session gets the mapped
 roles and roles assigned here are ignored. Give an API key a `role` when you create it;
@@ -469,15 +485,36 @@ secret or account, and when. Secret values are never recorded.
 | Recorded | Actions |
 |----------|---------|
 | Secrets (Vault and cloud-compatible APIs) | `secret.read`, `secret.write`, `secret.delete`, `secret.undelete`, `secret.restore`, `secret.destroy`, `secret.purge`, `secret.list`, `secret.describe` |
+| Refused secret access | `secret.denied`: a caller whose policy does not allow the operation, or a credential that could not be verified (recorded as actor type `anonymous`). The entry names the path and the capability asked for. |
+| Failed secret operations | `secret.failed`: the request got through and the operation errored, such as a missing secret or a bad request. The entry names the path, and the status. |
 | Tokens and namespaces | `token.create`, `namespace.create`, `namespace.delete` |
 | Sign-ins | `auth.login` (password, passkey, OpenID Connect), `auth.login_failed` (wrong second factor), `auth.identity_linked`, `user.register` |
 | Administration | `apikey.create`, `apikey.revoke`, `role.assign`, `role.remove`, `user.deactivate`, `totp.enable`, `totp.disable`, `passkey.register` |
 | Wallets | `wallet.create`, `wallet.grant`, `wallet.revoke`, `wallet.archive`, `wallet.export`, `wallet.sign_transaction`, `wallet.sign_message`, and `wallet.sign_denied` (an agent's request its grant refused) |
 | Wallet seeds | `wallet_seed.create`, `wallet_seed.derive`, `wallet_seed.export`, `wallet_seed.archive` |
 
-Refused and failed calls are not recorded, except a wallet signing request that a
-grant refused (`wallet.sign_denied`), which can be the first sign of a misbehaving agent. There is no API to read the log yet: query
-the table.
+Refusals and failures are recorded by default. Two switches turn them off, each read at
+startup (`true`/`false`, unset means on):
+
+```bash
+export SECRETD_AUDIT_DENIALS=true    # secret.denied
+export SECRETD_AUDIT_FAILURES=true   # secret.failed
+```
+
+A wallet signing request that a grant refused is recorded as `wallet.sign_denied`, which can be the first sign of a misbehaving agent.
+
+Client IP addresses are not recorded. A failed AWS call names its operation, but not the
+secret, because AWS puts the secret's name in the request body.
+
+Owners and admins read their organization's log in the web UI or with
+`GET /api/v1/audit` (PostgreSQL only), newest first:
+
+| Parameter | Meaning |
+|-----------|---------|
+| `q` | Text to find in the actor, action or resource (case-insensitive) |
+| `from`, `to` | RFC 3339 times; `from` is inclusive, `to` exclusive |
+| `limit` | Page size: 100 by default, at most 500 |
+| `before` | The previous page's `next_before`, for older entries |
 
 ## Architecture
 

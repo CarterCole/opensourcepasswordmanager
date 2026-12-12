@@ -776,6 +776,8 @@ async fn secret_operations_are_audited() {
         [
             ("secret.write", "/app/db"),
             ("secret.read", "/app/db"),
+            // A read of a missing secret is a failure, and is recorded.
+            ("secret.failed", "app/missing"),
             ("token.create", ""),
             ("secret.delete", "/app/db"),
             ("secret.undelete", "/app/db"),

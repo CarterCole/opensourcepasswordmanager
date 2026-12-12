@@ -139,13 +139,37 @@ async fn main() -> Result<()> {
 
     let mut app = Router::new()
         .nest("/v1", api::vault::vault_router(vault_state))
-        .nest("/", api::aws::aws_router(app_state.clone()))
-        .nest("/gcp", api::gcp::gcp_router(app_state.clone()))
-        .nest("/azure", api::azure::azure_router(app_state.clone()))
-        .nest("/client", api::cloudflare::cf_router(app_state.clone()))
+        .nest(
+            "/",
+            api::common::audited("aws", api::aws::aws_router(app_state.clone()), &app_state),
+        )
+        .nest(
+            "/gcp",
+            api::common::audited("gcp", api::gcp::gcp_router(app_state.clone()), &app_state),
+        )
+        .nest(
+            "/azure",
+            api::common::audited(
+                "azure",
+                api::azure::azure_router(app_state.clone()),
+                &app_state,
+            ),
+        )
+        .nest(
+            "/client",
+            api::common::audited(
+                "cloudflare",
+                api::cloudflare::cf_router(app_state.clone()),
+                &app_state,
+            ),
+        )
         .nest(
             "/bitwarden",
-            api::bitwarden::bitwarden_router(app_state.clone()),
+            api::common::audited(
+                "bitwarden",
+                api::bitwarden::bitwarden_router(app_state.clone()),
+                &app_state,
+            ),
         )
         .nest("/ui", ui::serve_ui())
         .route("/ui/", axum::routing::get(ui::index))
