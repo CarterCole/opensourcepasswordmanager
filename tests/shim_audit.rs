@@ -13,8 +13,12 @@ use uuid::Uuid;
 
 use opensourcepasswordmanager::{
     api::{
-        aws::aws_router, azure::router::azure_router, bitwarden::router::bitwarden_router,
-        cloudflare::router::cf_router, common::AppState, gcp::router::gcp_router,
+        aws::aws_router,
+        azure::router::azure_router,
+        bitwarden::router::bitwarden_router,
+        cloudflare::router::cf_router,
+        common::{audited, AppState},
+        gcp::router::gcp_router,
     },
     db::AuditLog,
 };
@@ -36,12 +40,22 @@ struct Harness {
 
 fn harness() -> Harness {
     let (state, backend) = common::make_app_state_with_backend();
+    // Mounted as main.rs mounts them, failure recording included.
     let app = Router::new()
-        .nest("/", aws_router(state.clone()))
-        .nest("/gcp", gcp_router(state.clone()))
-        .nest("/azure", azure_router(state.clone()))
-        .nest("/client", cf_router(state.clone()))
-        .nest("/bitwarden", bitwarden_router(state.clone()));
+        .nest("/", audited("aws", aws_router(state.clone()), &state))
+        .nest("/gcp", audited("gcp", gcp_router(state.clone()), &state))
+        .nest(
+            "/azure",
+            audited("azure", azure_router(state.clone()), &state),
+        )
+        .nest(
+            "/client",
+            audited("cloudflare", cf_router(state.clone()), &state),
+        )
+        .nest(
+            "/bitwarden",
+            audited("bitwarden", bitwarden_router(state.clone()), &state),
+        );
     Harness {
         state,
         backend,
@@ -316,7 +330,7 @@ async fn aws_update_that_changes_nothing_writes_nothing() {
 // ── refused and failed calls ────────────────────────────────────────────────
 
 #[tokio::test]
-async fn refused_and_failed_calls_leave_no_entry() {
+async fn refused_and_failed_calls_are_recorded() {
     let h = harness();
     h.aws_ok(
         "CreateSecret",
@@ -484,16 +498,25 @@ async fn refused_and_failed_calls_leave_no_entry() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    assert_eq!(h.entries(), seeded, "a refused or failed call was recorded");
+    // Each refusal (11 AWS, 17 others, a read-only role's write, and the caller with no
+    // credential) leaves one secret.denied; each failed call by a known caller (8 AWS
+    // not-found, 8 others, 3 bad requests) leaves one secret.failed.
+    let recorded = h.entries()[seeded.len()..].to_vec();
+    let denied = recorded.iter().filter(|e| e.0 == "secret.denied").count();
+    let failed = recorded.iter().filter(|e| e.0 == "secret.failed").count();
+    assert_eq!((denied, failed), (30, 19), "{recorded:?}");
+    assert_eq!(recorded.len(), denied + failed, "{recorded:?}");
+    h.assert_no_values(&["refused-value"]);
 
     // The same tokens are recorded once they are allowed.
+    let before = h.entries().len();
     let allowed = h.session(&["read secret/app/*"]);
     let (status, _) = h.send(aws(&allowed, "GetSecretValue", id)).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = h.send(aws(&reader, "ListSecrets", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        h.entries()[seeded.len()..],
+        h.entries()[before..],
         [
             entry("secret.read", "/app/db", "aws", "GetSecretValue"),
             entry("secret.list", "/", "aws", "ListSecrets"),
@@ -545,14 +568,13 @@ async fn aws_batch_get_records_each_secret_returned() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["SecretValues"].as_array().unwrap().len(), 1, "{body}");
+    // The secret the token may not read is refused, and recorded as such.
     assert_eq!(
         h.entries()[before..],
-        [entry(
-            "secret.read",
-            "/other/three",
-            "aws",
-            "BatchGetSecretValue"
-        )]
+        [
+            entry("secret.denied", "/app/one", "", ""),
+            entry("secret.read", "/other/three", "aws", "BatchGetSecretValue"),
+        ]
     );
     h.assert_no_values(&["batch-value"]);
 }
@@ -574,7 +596,11 @@ async fn aws_batch_get_is_capped_at_twenty_ids() {
     assert_eq!(body["__type"], "InvalidParameterException", "{body}");
     assert!(body["message"].as_str().unwrap().contains("20"), "{body}");
     assert!(body.get("SecretValues").is_none(), "{body}");
-    assert_eq!(h.entries(), before);
+    // Nothing is read, and the refused batch is recorded as a failure.
+    assert_eq!(
+        h.entries()[before.len()..],
+        [entry("secret.failed", "/", "aws", "BatchGetSecretValue")]
+    );
 
     // Entries that are not strings count toward the limit too.
     let mixed: Vec<Value> = (0..21).map(|n| json!(n)).collect();
@@ -590,7 +616,8 @@ async fn aws_batch_get_is_capped_at_twenty_ids() {
     // 20 is the most allowed.
     let body = h.aws_ok("BatchGetSecretValue", ids(20)).await;
     assert_eq!(body["SecretValues"].as_array().unwrap().len(), 20, "{body}");
-    assert_eq!(h.entries().len(), before.len() + 20);
+    // Both refused batches (21 ids, and 21 mixed entries) are recorded as failures.
+    assert_eq!(h.entries().len(), before.len() + 2 + 20);
     h.assert_no_values(&["capped-value"]);
 }
 
@@ -653,9 +680,18 @@ async fn gcp_placeholder_version_is_not_a_read() {
         ))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // Not a read, and a failure: recorded as one.
     assert_eq!(
         h.entries(),
-        vec![entry("secret.write", "/empty", "gcp", "CreateSecret")]
+        vec![
+            entry("secret.write", "/empty", "gcp", "CreateSecret"),
+            entry(
+                "secret.failed",
+                "/v1/projects/p/secrets/empty/versions/latest:access",
+                "gcp",
+                "GET"
+            ),
+        ]
     );
 }
 
@@ -694,10 +730,11 @@ async fn azure_operations_each_leave_their_entry() {
 }
 
 #[tokio::test]
-async fn azure_deleted_secret_stubs_leave_no_entry() {
+async fn azure_deleted_secret_stubs_record_only_their_failures() {
     let h = harness();
     let deleted = "/azure/vault/deletedsecrets/asecret";
-    // These touch nothing stored: two always answer 404, and purge is a no-op.
+    // These touch nothing stored: two always answer 404, and purge is a no-op. The 404s
+    // are failures and are recorded; the purge succeeds, so it is not.
     for (method, uri, expected) in [
         ("GET", deleted.to_string(), StatusCode::NOT_FOUND),
         ("POST", format!("{deleted}/recover"), StatusCode::NOT_FOUND),
@@ -706,7 +743,23 @@ async fn azure_deleted_secret_stubs_leave_no_entry() {
         let (status, body) = h.send(bearer(ROOT, method, &uri, Value::Null)).await;
         assert_eq!(status, expected, "{method} {uri}: {body}");
     }
-    assert_eq!(h.entries(), vec![]);
+    assert_eq!(
+        h.entries(),
+        vec![
+            entry(
+                "secret.failed",
+                "/vault/deletedsecrets/asecret",
+                "azure",
+                "GET"
+            ),
+            entry(
+                "secret.failed",
+                "/vault/deletedsecrets/asecret/recover",
+                "azure",
+                "POST"
+            ),
+        ]
+    );
 }
 
 // ── Cloudflare ──────────────────────────────────────────────────────────────
@@ -795,7 +848,15 @@ async fn cloudflare_batch_create_is_capped_at_a_hundred() {
         "{body}"
     );
     assert!(body["result"].is_null(), "{body}");
-    assert_eq!(h.entries(), vec![]);
+    assert_eq!(
+        h.entries()[0..],
+        [entry(
+            "secret.failed",
+            "/v4/accounts/a/secrets_store/stores/mystore/secrets",
+            "cloudflare",
+            "POST"
+        )]
+    );
     let (status, _) = h
         .send(bearer(ROOT, "GET", &format!("{CF}/K0"), Value::Null))
         .await;
@@ -804,15 +865,32 @@ async fn cloudflare_batch_create_is_capped_at_a_hundred() {
         StatusCode::NOT_FOUND,
         "an oversized batch was partly written"
     );
-    assert_eq!(h.entries(), vec![]);
+    assert_eq!(
+        h.entries(),
+        vec![
+            entry(
+                "secret.failed",
+                "/v4/accounts/a/secrets_store/stores/mystore/secrets",
+                "cloudflare",
+                "POST"
+            ),
+            entry(
+                "secret.failed",
+                "/v4/accounts/a/secrets_store/stores/mystore/secrets/K0",
+                "cloudflare",
+                "GET"
+            ),
+        ]
+    );
 
     // 100 is the most allowed, and each secret written is recorded.
     let body = h.ok("POST", CF, batch(100)).await;
     assert_eq!(body["result"].as_array().unwrap().len(), 100, "{body}");
+    // The two failures above come first; the 100 writes follow them.
     let entries = h.entries();
-    assert_eq!(entries.len(), 100);
+    assert_eq!(entries.len(), 2 + 100);
     assert_eq!(
-        entries[0],
+        entries[2],
         entry(
             "secret.write",
             "/cf/mystore/K0",
@@ -821,7 +899,7 @@ async fn cloudflare_batch_create_is_capped_at_a_hundred() {
         )
     );
     assert_eq!(
-        entries[99],
+        entries[101],
         entry(
             "secret.write",
             "/cf/mystore/K99",

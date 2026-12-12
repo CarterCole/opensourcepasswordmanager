@@ -109,7 +109,7 @@ pub async fn get_quota(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return cf_forbidden();
     }
     let count = state
@@ -131,7 +131,7 @@ pub async fn list_stores(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::List, &secret_target("/", "cf")) {
+    if !who.allow(Capability::List, &secret_target("/", "cf")).await {
         return cf_forbidden();
     }
     let store_id = Uuid::new_v4().to_string();
@@ -151,7 +151,7 @@ pub async fn create_store(
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("default");
-    if !who.can(Capability::Update, &store_target(name)) {
+    if !who.allow(Capability::Update, &store_target(name)).await {
         return cf_forbidden();
     }
     let store_id = Uuid::new_v4().to_string();
@@ -166,7 +166,7 @@ pub async fn get_store(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::Read, &store_target(&store)) {
+    if !who.allow(Capability::Read, &store_target(&store)).await {
         return cf_forbidden();
     }
     cf_ok(store_object(&store, "default"))
@@ -180,7 +180,7 @@ pub async fn delete_store(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::Delete, &store_target(&store)) {
+    if !who.allow(Capability::Delete, &store_target(&store)).await {
         return cf_forbidden();
     }
     cf_ok(Value::Null)
@@ -196,7 +196,7 @@ pub async fn list_store_secrets(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::List, &store_target(&store)) {
+    if !who.allow(Capability::List, &store_target(&store)).await {
         return cf_forbidden();
     }
     let path = cf_path(&store);
@@ -243,10 +243,19 @@ pub async fn batch_create_secrets(
     }
 
     // All or nothing: refuse the batch before writing any of it.
-    let allowed = items
+    let mut allowed = true;
+    for name in items
         .iter()
         .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
-        .all(|name| who.can(Capability::Update, &entry_target(&store, name)));
+    {
+        if !who
+            .allow(Capability::Update, &entry_target(&store, name))
+            .await
+        {
+            allowed = false;
+            break;
+        }
+    }
     if !allowed {
         return cf_forbidden();
     }
@@ -293,7 +302,10 @@ pub async fn get_store_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::Read, &entry_target(&store, &secret)) {
+    if !who
+        .allow(Capability::Read, &entry_target(&store, &secret))
+        .await
+    {
         return cf_forbidden();
     }
     let path = cf_path(&store);
@@ -338,10 +350,17 @@ pub async fn update_store_secret(
         .unwrap_or(&secret)
         .to_string();
     // The body may name a different secret than the URL; both must be allowed.
-    if ![&secret, &name]
-        .iter()
-        .all(|n| who.can(Capability::Update, &entry_target(&store, n)))
-    {
+    let mut allowed = true;
+    for n in [&secret, &name] {
+        if !who
+            .allow(Capability::Update, &entry_target(&store, n))
+            .await
+        {
+            allowed = false;
+            break;
+        }
+    }
+    if !allowed {
         return cf_forbidden();
     }
     let value = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -381,7 +400,10 @@ pub async fn delete_store_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return cf_forbidden();
     };
-    if !who.can(Capability::Delete, &entry_target(&store, &secret)) {
+    if !who
+        .allow(Capability::Delete, &entry_target(&store, &secret))
+        .await
+    {
         return cf_forbidden();
     }
     let path = cf_path(&store);

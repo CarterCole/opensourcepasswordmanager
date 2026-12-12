@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod folders;
 pub mod keys;
 pub mod oidc;
 pub mod passkey;

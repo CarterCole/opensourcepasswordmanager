@@ -222,7 +222,10 @@ async fn get_secret_value(state: AppState, who: Principal, body: Value) -> Respo
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Read, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -344,7 +347,10 @@ async fn create_secret(state: AppState, who: Principal, body: Value) -> Response
         }
     };
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
     let (plaintext, value_type) = extract_secret_value(&body);
@@ -414,7 +420,10 @@ async fn put_secret_value(state: AppState, who: Principal, body: Value) -> Respo
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
     let (plaintext, value_type) = extract_secret_value(&body);
@@ -472,7 +481,10 @@ async fn update_secret(state: AppState, who: Principal, body: Value) -> Response
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -575,7 +587,10 @@ async fn delete_secret(state: AppState, who: Principal, body: Value) -> Response
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Delete, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Delete, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -622,7 +637,10 @@ async fn restore_secret_handler(state: AppState, who: Principal, body: Value) ->
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -659,7 +677,7 @@ async fn restore_secret_handler(state: AppState, who: Principal, body: Value) ->
 }
 
 async fn list_secrets(state: AppState, who: Principal, body: Value) -> Response {
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return access_denied();
     }
 
@@ -740,7 +758,10 @@ async fn list_secret_version_ids(state: AppState, who: Principal, body: Value) -
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Read, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -823,7 +844,10 @@ async fn describe_secret(state: AppState, who: Principal, body: Value) -> Respon
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Read, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -889,7 +913,10 @@ async fn batch_get_secret_value(state: AppState, who: Principal, body: Value) ->
     for id_str in ids {
         let name = strip_arn(&id_str).to_string();
         let (path, sname) = name_to_path_name(&name);
-        if !who.can(Capability::Read, &secret_target(&path, &sname)) {
+        if !who
+            .allow(Capability::Read, &secret_target(&path, &sname))
+            .await
+        {
             errors.push(json!({
                 "SecretId": id_str,
                 "ErrorCode": "AccessDeniedException",
@@ -1008,7 +1035,10 @@ async fn tag_resource(state: AppState, who: Principal, body: Value, adding: bool
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 
@@ -1084,7 +1114,10 @@ async fn rotate_secret(state: AppState, who: Principal, body: Value) -> Response
     };
     let name = strip_arn(&secret_id_str).to_string();
     let (path, sname) = name_to_path_name(&name);
-    if !who.can(Capability::Update, &secret_target(&path, &sname)) {
+    if !who
+        .allow(Capability::Update, &secret_target(&path, &sname))
+        .await
+    {
         return access_denied();
     }
 

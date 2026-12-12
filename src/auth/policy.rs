@@ -25,6 +25,18 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// The capability's name as policies and the audit log spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Capability::Read => "read",
+            Capability::Create => "create",
+            Capability::Update => "update",
+            Capability::Delete => "delete",
+            Capability::List => "list",
+            Capability::Destroy => "destroy",
+        }
+    }
+
     fn parse(s: &str) -> Option<Capability> {
         match s.trim() {
             "read" => Some(Capability::Read),

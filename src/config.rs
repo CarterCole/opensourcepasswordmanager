@@ -123,6 +123,82 @@ pub struct OidcConfig {
     pub role_map: Vec<(String, String)>,
 }
 
+/// What the audit log records about secret access beyond successes. Both default on:
+/// a refused or failed attempt is what someone reviewing the log needs to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditSettings {
+    /// Refused secret access: a policy (or namespace) that said no. `secret.denied`.
+    pub denials: bool,
+    /// Failed secret operations: the request got through and the operation errored.
+    /// `secret.failed`.
+    pub failures: bool,
+}
+
+impl Default for AuditSettings {
+    fn default() -> Self {
+        Self {
+            denials: true,
+            failures: true,
+        }
+    }
+}
+
+/// Read `SECRETD_AUDIT_DENIALS` and `SECRETD_AUDIT_FAILURES` (`true`/`false`, `1`/`0`,
+/// `yes`/`no`, `on`/`off`). Unset means on. A value that is none of those stops startup.
+pub fn audit_settings_from_env() -> Result<AuditSettings> {
+    let defaults = AuditSettings::default();
+    Ok(AuditSettings {
+        denials: parse_switch(
+            "SECRETD_AUDIT_DENIALS",
+            std::env::var("SECRETD_AUDIT_DENIALS").ok(),
+            defaults.denials,
+        )?,
+        failures: parse_switch(
+            "SECRETD_AUDIT_FAILURES",
+            std::env::var("SECRETD_AUDIT_FAILURES").ok(),
+            defaults.failures,
+        )?,
+    })
+}
+
+/// One on/off setting: `raw` is the variable's value, `None` when it is unset. Unset or
+/// empty keeps `default`; anything that is not a recognised word is an error.
+fn parse_switch(name: &str, raw: Option<String>, default: bool) -> Result<bool> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => bail!("{name} must be true or false, got {raw:?}"),
+    }
+}
+
+#[cfg(test)]
+mod audit_switch_tests {
+    use super::parse_switch;
+
+    #[test]
+    fn audit_switches_default_on_and_refuse_a_typo() {
+        assert!(parse_switch("X", None, true).unwrap());
+        assert!(parse_switch("X", Some("  ".into()), true).unwrap());
+        assert!(!parse_switch("X", Some("off".into()), true).unwrap());
+        assert!(!parse_switch("X", Some("FALSE".into()), true).unwrap());
+        assert!(parse_switch("X", Some("1".into()), false).unwrap());
+        assert!(parse_switch("X", Some("tru".into()), true).is_err());
+        assert!(parse_switch("X", Some("0 always".into()), true).is_err());
+    }
+}
+
+/// The audit settings in force, read once from the environment. A bad value was
+/// already refused at startup, so this falls back to the defaults only if it is
+/// somehow reached without that check.
+pub fn audit_settings() -> AuditSettings {
+    static SETTINGS: std::sync::OnceLock<AuditSettings> = std::sync::OnceLock::new();
+    *SETTINGS.get_or_init(|| audit_settings_from_env().unwrap_or_default())
+}
+
 /// Parse `god=owner,staff=reader`. Strict: a typo must stop startup, not widen access.
 fn parse_role_map(raw: &str) -> Result<Vec<(String, String)>> {
     raw.split(',')
@@ -186,6 +262,8 @@ fn kith_from_env(rp_origin: Option<&str>) -> Result<Option<OidcConfig>> {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        // Refuse a typo in the audit switches now, not on the first refused request.
+        audit_settings_from_env()?;
         // JWT signing secret — required, no default. A weak or guessable secret
         // lets anyone forge session tokens, so refuse to start without a strong one.
         let jwt_secret = std::env::var("SECRETD_JWT_SECRET").context(

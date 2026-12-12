@@ -96,7 +96,10 @@ pub async fn set_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Update, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Update, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
 
@@ -145,7 +148,10 @@ pub async fn get_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Read, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Read, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
 
@@ -186,7 +192,10 @@ pub async fn get_secret_version(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Read, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Read, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
 
@@ -227,7 +236,10 @@ pub async fn delete_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Delete, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Delete, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
 
@@ -276,7 +288,7 @@ pub async fn list_secrets(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return forbidden();
     }
 
@@ -319,7 +331,10 @@ pub async fn list_versions(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Read, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Read, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
 
@@ -365,7 +380,10 @@ pub async fn get_deleted(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Read, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Read, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
     azure_error(
@@ -382,7 +400,10 @@ pub async fn recover_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Update, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Update, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
     azure_error(
@@ -399,7 +420,10 @@ pub async fn purge_secret(
     let Ok(who) = require_auth(&state, &headers).await else {
         return unauthorized();
     };
-    if !who.can(Capability::Destroy, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Destroy, &secret_target("/", &name))
+        .await
+    {
         return forbidden();
     }
     StatusCode::NO_CONTENT.into_response()

@@ -11,7 +11,7 @@ use axum::{
 use serde_json::json;
 use std::sync::Arc;
 
-use super::{auth, keys, oidc, passkey, totp, users};
+use super::{audit, auth, folders, keys, oidc, passkey, totp, users};
 use crate::auth::{manager::AuthManager, session::SessionService};
 use crate::config::Config;
 
@@ -30,10 +30,11 @@ pub struct NativeState {
 }
 
 pub fn native_router(state: NativeState) -> Router {
-    // Admin-only routes: key & user management. Requires a valid bearer token
+    // Admin-only routes: key & user management and the audit log. Requires a valid bearer token
     // AND an admin-tier role. `require_auth` is the outer layer so it runs first
     // and injects Claims; `require_admin` then checks the role (fail closed).
     let admin = Router::new()
+        .route("/audit", get(audit::list))
         .route("/keys", get(keys::list_keys))
         .route("/keys", post(keys::create_key))
         .route("/keys/:id", delete(keys::revoke_key))
@@ -43,6 +44,8 @@ pub fn native_router(state: NativeState) -> Router {
             "/users/:id/roles/:role",
             put(users::assign_role).delete(users::remove_role),
         )
+        .route("/folders", get(folders::list).put(folders::put))
+        .route("/folders/:id", delete(folders::revoke))
         .layer(middleware::from_fn(require_admin))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -158,7 +161,8 @@ async fn require_auth(State(s): State<NativeState>, mut req: Request, next: Next
     match s.sessions.validate(&token) {
         Ok(claims)
             if claims.ns.is_empty()
-                && crate::auth::session::subject_is_live(&s.pool, &claims.sub).await =>
+                && crate::auth::session::subject_is_live(&s.pool, &claims.sub, claims.iat)
+                    .await =>
         {
             req.extensions_mut().insert(claims);
             next.run(req).await
