@@ -302,20 +302,39 @@ export function revokeApiKey(id: string): Promise<void> {
 // ── Audit ─────────────────────────────────────────────────────────────────────
 
 export interface AuditEvent {
-  id: string
+  id: number
   timestamp: string
-  actor: string
   action: string
-  resource: string
-  ip: string
+  actor: string | null
+  actor_type: string | null
+  resource_type: string | null
+  resource_id: string | null
+  resource: string | null
+  metadata: Record<string, unknown>
 }
 
-export interface AuditResponse {
+export interface AuditPage {
   events: AuditEvent[]
+  /** Pass as `before` to get the next older page; null on the last one. */
+  next_before: number | null
 }
 
-export function listAuditEvents(): Promise<AuditResponse> {
-  return request<AuditResponse>('/api/v1/audit')
+export interface AuditQuery {
+  before?: number
+  q?: string
+  /** RFC 3339, inclusive. */
+  from?: string
+  /** RFC 3339, exclusive. */
+  to?: string
+}
+
+export function listAuditEvents(query: AuditQuery = {}): Promise<AuditPage> {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== '') params.set(key, String(value))
+  }
+  const qs = params.toString()
+  return request<AuditPage>(`/api/v1/audit${qs ? `?${qs}` : ''}`)
 }
 
 // ── Sync configs ──────────────────────────────────────────────────────────────

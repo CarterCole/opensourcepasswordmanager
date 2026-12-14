@@ -1,6 +1,6 @@
 //! JWT session tokens.
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -86,6 +86,13 @@ impl SessionService {
     }
 }
 
+/// True if a session or token issued at `issued_at` (seconds since the epoch) was made
+/// no later than `cut_off`, so the cut-off ends it. A session made in the very second
+/// of a cut-off is ended too: its person just signs in again.
+pub fn issued_before(issued_at: usize, cut_off: DateTime<Utc>) -> bool {
+    i64::try_from(issued_at).map_or(true, |t| t <= cut_off.timestamp())
+}
+
 /// Whether the principal behind a session or created token may still act.
 ///
 /// A JWT is self-contained, so by itself it would keep working until it expired,
@@ -93,8 +100,10 @@ impl SessionService {
 /// `sub` is the user who signed in, or the user or API key that created the token.
 /// When it names one of those, that one must still be active (for a key: neither
 /// revoked nor expired). A `sub` that names neither (a token made with the dev root
-/// token) has nothing to revoke and passes. Anything we cannot check fails closed.
-pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
+/// token) has nothing to revoke and passes. A user whose folder grants changed has a
+/// cut-off, and any session or token issued before it is refused. `issued_at` is the
+/// token's `iat`. Anything we cannot check fails closed.
+pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str, issued_at: usize) -> bool {
     use sqlx::Row;
     let Ok(id) = Uuid::parse_str(sub) else {
         return false;
@@ -102,7 +111,8 @@ pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
     let row = sqlx::query(
         "SELECT (SELECT is_active FROM users WHERE id = $1) AS user_active,
                 (SELECT revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
-                   FROM api_keys WHERE id = $1) AS key_live",
+                   FROM api_keys WHERE id = $1) AS key_live,
+                (SELECT valid_after FROM session_cutoffs WHERE user_id = $1) AS valid_after",
     )
     .bind(id)
     .fetch_one(pool)
@@ -111,12 +121,32 @@ pub async fn subject_is_live(pool: &sqlx::PgPool, sub: &str) -> bool {
         Ok(r) => {
             let user_active: Option<bool> = r.try_get("user_active").unwrap_or(Some(false));
             let key_live: Option<bool> = r.try_get("key_live").unwrap_or(Some(false));
-            user_active != Some(false) && key_live != Some(false)
+            let Ok(valid_after) = r.try_get::<Option<DateTime<Utc>>, _>("valid_after") else {
+                return false;
+            };
+            let cut_off = valid_after.is_some_and(|t| issued_before(issued_at, t));
+            user_active != Some(false) && key_live != Some(false) && !cut_off
         }
         Err(e) => {
             tracing::error!("cannot check whether token subject {id} is still active: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn sessions_issued_up_to_a_cut_off_end_and_later_ones_do_not() {
+        let cut = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        assert!(issued_before(1_699_999_999, cut));
+        assert!(issued_before(1_700_000_000, cut));
+        assert!(!issued_before(1_700_000_001, cut));
+        // A value too large to be a timestamp is treated as ended, not kept.
+        assert!(issued_before(usize::MAX, cut));
     }
 }
 

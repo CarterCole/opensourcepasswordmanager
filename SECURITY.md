@@ -53,8 +53,9 @@ These are documented so operators can make informed decisions:
   Whoever controls that mailbox at the provider controls the account, so only connect
   a provider you trust for that. Each link is recorded as `auth.identity_linked`.
 - **The audit log is an ordinary table.** It is not tamper-evident, the database
-  role the server uses can rewrite it, refused requests are not recorded, and there
-  is no API to read it.
+  role the server uses can rewrite it, and refused requests and client IP addresses
+  are not recorded. Reading it (`GET /api/v1/audit`, admin only) is not recorded
+  either.
 - **Values stored before binding (below) can be laundered once.** The upgrade
   re-encrypts each legacy row bound to the row it is in, so a value that had
   already been moved under another name before the upgrade stays there. Until
@@ -67,7 +68,7 @@ These are documented so operators can make informed decisions:
   It affects SQLite mode only.
 - **Role changes wait for the next sign-in.** Roles are read at sign-in and carried
   in the JWT, so a role added or removed in the database takes effect when the
-  session expires (7 days; 12 hours when an OpenID Connect role map is used).
+  session expires (7 days; one hour when an OpenID Connect role map is used).
   Deactivating a user or revoking an API key does take effect at once. A single
   session cannot be revoked by itself, and removing someone at the OpenID Connect
   provider is only noticed at their next sign-in: deactivate the user here to cut

@@ -58,10 +58,41 @@ pub struct Principal {
     policies: Vec<String>,
     /// For the audit log: who this is (see [`AppState::audit`]).
     claims: crate::api::vault::auth::VaultClaims,
+    /// Writes the audit entry for a refusal.
+    vault: crate::api::vault::auth::VaultState,
 }
 
 impl Principal {
     /// True if the caller's policies grant `cap` on `target` (see [`secret_target`]).
+    /// A refusal is recorded as `secret.denied` unless the audit settings turn denials
+    /// off. Every policy check a handler makes goes through here, so each refusal is
+    /// logged once, where it happens.
+    pub async fn allow(&self, cap: Capability, target: &str) -> bool {
+        if policy::allows(&self.policies, target, cap) {
+            return true;
+        }
+        if crate::config::audit_settings().denials {
+            let resource = format!("/{}", target.strip_prefix("secret/").unwrap_or(target));
+            self.vault
+                .audit(
+                    &self.claims,
+                    "secret.denied",
+                    "secret",
+                    None,
+                    &resource,
+                    serde_json::json!({
+                        "mount": "secret",
+                        "capability": cap.name(),
+                        "reason": "policy",
+                    }),
+                )
+                .await;
+        }
+        false
+    }
+
+    /// The same check as [`Principal::allow`] without recording a refusal. For a check
+    /// that another allowed check may still satisfy: the caller records the outcome.
     pub fn can(&self, cap: Capability, target: &str) -> bool {
         policy::allows(&self.policies, target, cap)
     }
@@ -70,6 +101,99 @@ impl Principal {
     pub fn is_admin(&self) -> bool {
         policy::is_root(&self.policies)
     }
+}
+
+/// The shim a failure middleware watches, with what it needs to record.
+#[derive(Clone)]
+pub struct ShimAudit {
+    pub api: &'static str,
+    pub state: AppState,
+}
+
+/// `router`, with its refusals and failures recorded (see [`audit_failures`]).
+pub fn audited(api: &'static str, router: axum::Router, state: &AppState) -> axum::Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        ShimAudit {
+            api,
+            state: state.clone(),
+        },
+        audit_failures,
+    ))
+}
+
+/// Records what a cloud-compat shim refused or failed to do: `secret.denied` for a
+/// refused caller, `secret.failed` for an operation that errored. Successes are
+/// recorded by the handlers themselves, and a policy refusal by [`Principal::allow`],
+/// so a 403 from an authenticated caller is not recorded again here. The secret's
+/// name is not in the path for AWS (it is in the body), so those entries name the
+/// operation only. Unless the audit settings turn them off.
+pub async fn audit_failures(
+    axum::extract::State(shim): axum::extract::State<ShimAudit>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let headers = req.headers().clone();
+    let operation = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .map(|t| t.rsplit('.').next().unwrap_or(t).to_string())
+        // Outside AWS the path is in the resource; the operation is the method.
+        .unwrap_or_else(|| req.method().to_string());
+    let resource = format!("/{}", req.uri().path().trim_matches('/'));
+    let response = next.run(req).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let settings = crate::config::audit_settings();
+    let metadata = serde_json::json!({
+        "api": shim.api,
+        "op": operation,
+        "status": status.as_u16(),
+    });
+    match require_auth(&shim.state, &headers).await {
+        Ok(who) => {
+            if status != StatusCode::FORBIDDEN && settings.failures {
+                who.vault
+                    .audit(
+                        &who.claims,
+                        "secret.failed",
+                        "secret",
+                        None,
+                        &resource,
+                        metadata,
+                    )
+                    .await;
+            }
+        }
+        Err(_) => {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                && settings.denials
+            {
+                // No credential we can verify: there is no caller to name.
+                if let Err(e) = shim
+                    .state
+                    .db
+                    .write_audit(
+                        Some(shim.state.default_org_id),
+                        None,
+                        "anonymous",
+                        None,
+                        "secret.denied",
+                        Some("secret"),
+                        None,
+                        Some(&resource),
+                        None,
+                        metadata,
+                    )
+                    .await
+                {
+                    tracing::error!("audit log: could not record a refused caller: {e}");
+                }
+            }
+        }
+    }
+    response
 }
 
 /// The policy target of the secret `name` in the stored folder `path`: the same
@@ -139,6 +263,7 @@ pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<Princ
             return Ok(Principal {
                 policies: claims.policies.clone(),
                 claims,
+                vault,
             });
         }
     }

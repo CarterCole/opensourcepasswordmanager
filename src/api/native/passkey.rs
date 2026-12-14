@@ -15,6 +15,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::api::native::router::NativeState;
+use crate::auth::grants;
 use crate::auth::passkey::{parse_credentials, serialize_credentials};
 use crate::auth::Claims;
 
@@ -206,7 +207,14 @@ pub async fn login_finish(
         return err(StatusCode::UNAUTHORIZED, "passkey authentication failed");
     };
 
-    let roles = fetch_roles(&s.pool, uid, org).await;
+    let mut roles = fetch_roles(&s.pool, uid, org).await;
+    // Folder grants and the personal scope. A database error leaves the grants out.
+    roles.extend(
+        grants::grant_rules(&s.pool, org, uid, &[])
+            .await
+            .unwrap_or_default(),
+    );
+    roles.push(grants::personal_rule(uid));
     match s.sessions.issue(uid, org, &email, roles, true, 86400 * 7) {
         Ok(t) => {
             super::audit::record(

@@ -114,7 +114,7 @@ pub async fn list_collections(State(state): State<AppState>, headers: HeaderMap)
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return bw_forbidden();
     }
 
@@ -164,7 +164,7 @@ pub async fn create_collection(
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::Update, &secret_target("/", "")) {
+    if !who.allow(Capability::Update, &secret_target("/", "")).await {
         return bw_forbidden();
     }
 
@@ -195,7 +195,7 @@ pub async fn get_collection(
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::Read, &secret_target("/", "")) {
+    if !who.allow(Capability::Read, &secret_target("/", "")).await {
         return bw_forbidden();
     }
 
@@ -222,7 +222,7 @@ pub async fn update_collection(
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::Update, &secret_target("/", "")) {
+    if !who.allow(Capability::Update, &secret_target("/", "")).await {
         return bw_forbidden();
     }
 
@@ -252,7 +252,7 @@ pub async fn delete_collection(
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::Delete, &secret_target("/", "")) {
+    if !who.allow(Capability::Delete, &secret_target("/", "")).await {
         return bw_forbidden();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -321,7 +321,7 @@ pub async fn list_events(State(state): State<AppState>, headers: HeaderMap) -> R
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return bw_forbidden();
     }
     (
@@ -337,7 +337,7 @@ pub async fn list_policies(State(state): State<AppState>, headers: HeaderMap) ->
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return bw_forbidden();
     }
     (
@@ -355,7 +355,7 @@ pub async fn get_policy(
     let Ok(who) = require_auth(&state, &headers).await else {
         return bw_error(StatusCode::UNAUTHORIZED, "Not authorized");
     };
-    if !who.can(Capability::Read, &secret_target("/", "")) {
+    if !who.allow(Capability::Read, &secret_target("/", "")).await {
         return bw_forbidden();
     }
     (

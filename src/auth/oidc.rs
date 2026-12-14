@@ -41,6 +41,26 @@ pub struct OidcIdentity {
     pub acr: Option<String>,
     /// The provider's `roles` claim (Kith: roles from the hub's policy org).
     pub roles: Vec<String>,
+    /// The provider's `groups` claim: folder grants name these.
+    pub groups: Vec<String>,
+    /// How long a session from this sign-in should last, from the provider's
+    /// `session_ttl` claim (set by the org's policy). `None` when absent or outside
+    /// the allowed range, so the caller's default applies.
+    pub session_secs: Option<u32>,
+}
+
+/// Shortest session a provider may ask for: one minute.
+pub const MIN_PROVIDER_SESSION_SECS: u32 = 60;
+/// Longest session a provider may ask for: seven days.
+pub const MAX_PROVIDER_SESSION_SECS: u32 = 7 * 86_400;
+
+/// The provider's `session_ttl` claim, if it is a whole number of seconds in range.
+fn session_secs(claims: &serde_json::Value) -> Option<u32> {
+    claims
+        .get("session_ttl")
+        .and_then(|v| v.as_u64())
+        .and_then(|s| u32::try_from(s).ok())
+        .filter(|s| (MIN_PROVIDER_SESSION_SECS..=MAX_PROVIDER_SESSION_SECS).contains(s))
 }
 
 impl OidcIdentity {
@@ -438,16 +458,23 @@ pub fn verify_id_token(
         email_verified,
         name: s("name").or_else(|| s("preferred_username")),
         acr: s("acr"),
-        roles: claims
-            .get("roles")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        roles: string_array(&claims, "roles"),
+        groups: string_array(&claims, "groups"),
+        session_secs: session_secs(&claims),
     })
+}
+
+/// A claim that is an array of strings. Anything else, or a missing claim, is empty.
+fn string_array(claims: &serde_json::Value, name: &str) -> Vec<String> {
+    claims
+        .get(name)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ── logins in flight ───────────────────────────────────────────────────────────
@@ -557,6 +584,34 @@ impl AuthProvider for OidcProvider {
 
     async fn authenticate(&self, _: &Credentials, _: &sqlx::PgPool) -> Result<AuthUser> {
         Err(anyhow!("use the redirect flow for this provider"))
+    }
+}
+
+#[cfg(test)]
+mod session_ttl_tests {
+    use super::session_secs;
+    use serde_json::json;
+
+    #[test]
+    fn the_org_sets_the_session_length_within_bounds() {
+        assert_eq!(session_secs(&json!({"session_ttl": 900})), Some(900));
+        assert_eq!(session_secs(&json!({"session_ttl": 60})), Some(60));
+        assert_eq!(
+            session_secs(&json!({"session_ttl": 604_800})),
+            Some(604_800)
+        );
+        // Absent, out of range, or not a whole number: the caller's default applies.
+        for claim in [
+            json!({}),
+            json!({"session_ttl": 59}),
+            json!({"session_ttl": 604_801}),
+            json!({"session_ttl": 0}),
+            json!({"session_ttl": -5}),
+            json!({"session_ttl": "3600"}),
+            json!({"session_ttl": 1.5}),
+        ] {
+            assert_eq!(session_secs(&claim), None, "{claim}");
+        }
     }
 }
 
