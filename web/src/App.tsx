@@ -5,6 +5,7 @@ import Login from './pages/Login'
 import Secrets from './pages/Secrets'
 import ApiKeys from './pages/ApiKeys'
 import Sync from './pages/Sync'
+import Passwords from './pages/Passwords'
 import AuditLog from './pages/AuditLog'
 import Wallets from './pages/wallets/Wallets'
 import WalletDetail from './pages/wallets/WalletDetail'
@@ -43,6 +44,7 @@ export default function App() {
               <Route index element={<Navigate to="/secrets" replace />} />
               <Route path="secrets" element={<Secrets />} />
               <Route path="secrets/:mount/*" element={<Secrets />} />
+              <Route path="passwords" element={<Passwords />} />
               <Route path="wallets" element={<Wallets />} />
               <Route path="wallets/:id" element={<WalletDetail />} />
               <Route path="api-keys" element={<ApiKeys />} />

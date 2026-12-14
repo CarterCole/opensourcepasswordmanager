@@ -647,3 +647,107 @@ export function exportSeed(seedId: string, confirm_address: string): Promise<Exp
     cache: 'no-store',
   })
 }
+
+// ── Passwords from other managers ─────────────────────────────────────────────
+// Imports of export files (Google, Apple, Bitwarden/Vaultwarden, CXF) and
+// Vaultwarden accounts synced on a schedule. Logins land in the `secret` mount at
+// `<folder>/<site>/<username>`.
+
+export type ImportAction = 'created' | 'updated' | 'unchanged' | 'kept' | 'failed' | 'removed'
+
+export interface PasswordReport {
+  total: number
+  created: number
+  updated: number
+  unchanged: number
+  kept: number
+  failed: number
+  duplicates: number
+  removed: number
+  skipped: { row: number; reason: string }[]
+  entries: { path: string; action: ImportAction; error?: string }[]
+  entries_truncated?: boolean
+  dry_run: boolean
+  format?: string
+  folder?: string
+}
+
+export interface ImportPasswords {
+  content: string
+  source?: string
+  folder?: string
+  on_existing?: 'update' | 'keep'
+  dry_run?: boolean
+}
+
+export function importPasswords(body: ImportPasswords): Promise<PasswordReport> {
+  return request<PasswordReport>('/api/v1/passwords/import', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export interface PasswordSource {
+  id: string
+  kind: 'vaultwarden'
+  name: string
+  server_url: string
+  email: string
+  client_id: string | null
+  folder: string
+  interval_minutes: number
+  remove_missing: boolean
+  enabled: boolean
+  created_at: string
+  next_run_at: string
+  last_run_at: string | null
+  last_success_at: string | null
+  last_error: string | null
+  last_report: Omit<PasswordReport, 'entries' | 'skipped' | 'dry_run'> & { skipped: number } | null
+}
+
+export function listPasswordSources(): Promise<PasswordSource[]> {
+  return request<{ sources: PasswordSource[] }>('/api/v1/passwords/sources').then((r) => r.sources)
+}
+
+export interface CreatePasswordSource {
+  name: string
+  server_url: string
+  email: string
+  master_password: string
+  client_id?: string
+  client_secret?: string
+  folder?: string
+  interval_minutes?: number
+  remove_missing?: boolean
+}
+
+export function createPasswordSource(
+  body: CreatePasswordSource,
+): Promise<{ source: PasswordSource; report: PasswordReport | { error: string } }> {
+  return request('/api/v1/passwords/sources', { method: 'POST', body: JSON.stringify(body) })
+}
+
+export interface UpdatePasswordSource {
+  enabled?: boolean
+  interval_minutes?: number
+  remove_missing?: boolean
+  master_password?: string
+  client_id?: string
+  client_secret?: string
+}
+
+export function updatePasswordSource(id: string, body: UpdatePasswordSource): Promise<PasswordSource> {
+  return request(`/api/v1/passwords/sources/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  })
+}
+
+export function deletePasswordSource(id: string): Promise<void> {
+  return request(`/api/v1/passwords/sources/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function syncPasswordSource(id: string): Promise<PasswordReport> {
+  return request(`/api/v1/passwords/sources/${encodeURIComponent(id)}/sync`, { method: 'POST' })
+}

@@ -115,6 +115,12 @@ These are documented so operators can make informed decisions:
   hub). Revoking a grant takes effect at once; revoking the agent's device at the hub
   stops new tokens, not one already issued. secretd does not follow the hub's
   revocation feed.
+- **A Vaultwarden sync source holds that account's master password.** It is sealed
+  with the KEK, bound to its row, and never returned, but secretd must open it to
+  decrypt the vault on each sync, so anyone with the KEK and the database can read the
+  whole Vaultwarden vault. Prefer a dedicated account, shared through an organization
+  collection, over your main one. Owners and admins can point a source at any URL the
+  server can reach; the sign-in follows no redirects.
 - **AWS SigV4 signatures are not verified.** The access key id must itself be an API
   key (or the dev token) and works as a bearer credential; use TLS.
 

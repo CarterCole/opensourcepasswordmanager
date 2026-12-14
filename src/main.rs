@@ -226,6 +226,17 @@ async fn main() -> Result<()> {
                 agents,
             },
         ));
+        // Logins imported from other password managers, and Vaultwarden accounts
+        // kept in step on a schedule.
+        let passwords_state = api::native::passwords::PasswordsState::new(
+            native_state.clone(),
+            store.clone(),
+            backend.clone(),
+            default_org_id,
+            default_env_id,
+        );
+        api::native::passwords::spawn_scheduler(passwords_state.clone());
+        app = app.merge(api::native::passwords::passwords_router(passwords_state));
         // Sign-in throttle rows are shared by every instance; drop the stale ones.
         api::native::ratelimit::spawn_purge(pool.clone());
         app = app.merge(api::native::native_router(native_state));

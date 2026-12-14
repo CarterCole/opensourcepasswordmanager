@@ -4,6 +4,7 @@ pub mod folders;
 pub mod keys;
 pub mod oidc;
 pub mod passkey;
+pub mod passwords;
 pub mod ratelimit;
 pub mod router;
 pub mod totp;

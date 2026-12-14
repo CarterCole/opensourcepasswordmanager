@@ -13,12 +13,14 @@ import {
   FileKey,
   Lock,
   Wallet,
+  KeyRound,
 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { listMounts, listSecrets } from '../api/client'
 
 const NAV_ITEMS = [
   { to: '/secrets', icon: Key, label: 'Secrets' },
+  { to: '/passwords', icon: KeyRound, label: 'Passwords' },
   { to: '/wallets', icon: Wallet, label: 'Wallets' },
   { to: '/api-keys', icon: Fingerprint, label: 'API Keys' },
   { to: '/sync', icon: RefreshCw, label: 'Sync' },
