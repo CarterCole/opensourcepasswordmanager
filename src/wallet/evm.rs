@@ -193,8 +193,22 @@ impl EvmKey {
         Address::from_key(self.0.verifying_key())
     }
 
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        self.0.verifying_key()
+    }
+
+    /// ECDSA over a 32-byte digest, `s` in the lower half, DER-encoded (Bitcoin and
+    /// XRP Ledger signatures).
+    pub fn sign_digest_der(&self, digest: &[u8; 32]) -> Result<Vec<u8>> {
+        let (r, s, _) = self.sign_digest(digest)?;
+        let mut rs = [0u8; 64];
+        rs[..32].copy_from_slice(&r);
+        rs[32..].copy_from_slice(&s);
+        Ok(Signature::from_slice(&rs)?.to_der().as_bytes().to_vec())
+    }
+
     /// Sign a 32-byte digest: `(r, s, y_parity)` with `s` in the lower half (EIP-2).
-    fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 32], [u8; 32], u8)> {
+    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 32], [u8; 32], u8)> {
         let (sig, recid): (Signature, RecoveryId) = self
             .0
             .sign_prehash_recoverable(digest)

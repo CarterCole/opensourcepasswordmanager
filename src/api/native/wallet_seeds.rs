@@ -1,9 +1,12 @@
 //! /api/v1/wallet-seeds — seed-phrase (HD) wallets.
 //!
 //! A seed is a BIP-39 mnemonic, generated here or imported, with an optional
-//! passphrase. Its accounts are derived along BIP-32 paths (BIP-44
-//! `m/44'/60'/0'/0/{index}` by default) and each becomes an ordinary wallet: it is
-//! listed, granted to Kith agents and signed with exactly like a single-key wallet.
+//! passphrase. Its accounts are derived on any chain secretd supports, along each
+//! chain's usual path (BIP-44 `m/44'/60'/0'/0/{index}` for EVM, BIP-84 for
+//! Bitcoin, SLIP-10 for Solana and Stellar: see
+//! [`Chain::default_path`](crate::wallet::chain::Chain::default_path)), and each
+//! becomes an ordinary wallet: it is listed, granted to Kith agents and signed
+//! with exactly like a single-key wallet.
 //! An agent only ever sees a derived account's address; neither the mnemonic nor
 //! any derived key reaches it.
 //!
@@ -35,8 +38,8 @@ use super::wallets::{
 use crate::auth::Claims;
 use crate::wallet::{
     self,
+    chain::Chain,
     hd::{self, Seed},
-    CHAIN_EVM,
 };
 
 /// Most accounts derived when a seed is created.
@@ -66,10 +69,20 @@ const SEED_COLS: &str = "id, name, words, passphrase_sealed IS NOT NULL AS has_p
      first_address, created_at, archived_at";
 
 fn seed_json(r: &sqlx::postgres::PgRow, accounts: Vec<Value>) -> Value {
+    let mut chains: Vec<&str> = vec![];
+    for a in &accounts {
+        if let Some(c) = a["chain"].as_str() {
+            if !chains.contains(&c) {
+                chains.push(c);
+            }
+        }
+    }
+    let chains: Vec<String> = chains.into_iter().map(str::to_owned).collect();
     json!({
         "id": r.get::<Uuid, _>("id"),
         "name": r.get::<String, _>("name"),
-        "chain": CHAIN_EVM,
+        // The chains it has accounts on.
+        "chains": chains,
         "words": r.get::<i16, _>("words"),
         "has_passphrase": r.get::<bool, _>("has_passphrase"),
         "first_address": r.get::<String, _>("first_address"),
@@ -127,9 +140,32 @@ pub struct CreateSeed {
     /// The optional BIP-39 passphrase (the "25th word").
     #[serde(default)]
     pub passphrase: Option<String>,
-    /// How many accounts to derive now, from index 0 on the BIP-44 path. Default 1.
+    /// How many accounts to derive now on each chain, from index 0 on the chain's
+    /// default path. Default 1.
     #[serde(default)]
     pub accounts: Option<u32>,
+    /// The chains to derive them on. Default `["evm"]`.
+    #[serde(default)]
+    pub chains: Option<Vec<String>>,
+}
+
+/// An account derived when a seed is created, ready to insert.
+struct Account {
+    wallet_id: Uuid,
+    chain: Chain,
+    index: u32,
+    path: String,
+    address: String,
+    sealed: Vec<u8>,
+}
+
+/// The name of a seed's account on its chain's default path. EVM accounts keep
+/// the plain `{seed} #{index}` they have always had.
+fn account_name(seed: &str, chain: Chain, index: u32) -> String {
+    match chain {
+        Chain::Evm => format!("{seed} #{index}"),
+        _ => format!("{seed} {chain} #{index}"),
+    }
 }
 
 async fn create_seed(
@@ -161,6 +197,32 @@ async fn create_seed(
             "words is for a generated mnemonic; an imported one has its own",
         );
     }
+    let chains = match body
+        .chains
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|c| Chain::parse(c))
+        .collect::<anyhow::Result<Vec<_>>>()
+    {
+        Ok(c) if c.is_empty() && body.chains.is_some() => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "chains must name at least one chain",
+            )
+        }
+        Ok(c) if c.is_empty() => vec![Chain::Evm],
+        Ok(mut c) => {
+            let mut seen = vec![];
+            c.retain(|x| {
+                let new = !seen.contains(x);
+                seen.push(*x);
+                new
+            });
+            c
+        }
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     let imported = body.mnemonic.is_some();
     let mnemonic = body.mnemonic.map(zeroize::Zeroizing::new);
     let passphrase = zeroize::Zeroizing::new(body.passphrase.unwrap_or_default());
@@ -174,22 +236,31 @@ async fn create_seed(
             Some(m) => Seed::import(m, &passphrase)?,
             None => Seed::generate(words, &passphrase)?,
         };
-        let paths = (0..n)
-            .map(|i| hd::parse_path(&hd::evm_path(i)))
+        let wanted = chains
+            .iter()
+            .flat_map(|c| (0..n).map(move |i| (*c, i)))
+            .map(|(c, i)| Ok((c, i, hd::parse_path_for(c, &c.default_path(i))?)))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let keys = seed.derive_many(&paths)?;
+        let keys = seed.derive_keys(
+            &wanted
+                .iter()
+                .map(|(c, _, p)| (*c, p.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         let (phrase_sealed, pass_sealed) = wallet::seal_seed(&crypto, org, seed_id, &seed)?;
-        let accounts = paths
+        let accounts = wanted
             .iter()
             .zip(&keys)
-            .map(|(p, k)| {
+            .map(|((c, i, p), k)| {
                 let wallet_id = Uuid::new_v4();
-                Ok((
+                Ok(Account {
                     wallet_id,
-                    p.to_string(),
-                    k.address().to_string(),
-                    wallet::seal_key(&crypto, org, wallet_id, k)?,
-                ))
+                    chain: *c,
+                    index: *i,
+                    path: p.to_string(),
+                    address: k.address(*c)?,
+                    sealed: wallet::seal_wallet_key(&crypto, org, wallet_id, *c, k)?,
+                })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok((
@@ -198,16 +269,17 @@ async fn create_seed(
             phrase_sealed,
             pass_sealed,
             accounts,
+            wallet::seed_first_address(&seed)?.to_string(),
         ))
     })
     .await;
-    let (word_count, has_passphrase, phrase_sealed, pass_sealed, accounts) = match made {
-        Ok(Ok(v)) => v,
-        // Messages from `hd` never repeat the words or the passphrase.
-        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        Err(r) => return r,
-    };
-    let first_address = accounts[0].2.clone();
+    let (word_count, has_passphrase, phrase_sealed, pass_sealed, accounts, first_address) =
+        match made {
+            Ok(Ok(v)) => v,
+            // Messages from `hd` never repeat the words or the passphrase.
+            Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+            Err(r) => return r,
+        };
 
     let mut tx = match s.native.pool.begin().await {
         Ok(t) => t,
@@ -246,24 +318,24 @@ async fn create_seed(
         Err(e) => return db_err(e),
     };
     let mut wallets = vec![];
-    for (i, (wallet_id, path, address, sealed)) in accounts.iter().enumerate() {
-        let wname = format!("{name} #{i}");
+    for a in &accounts {
+        let wname = account_name(&name, a.chain, a.index);
         let w = sqlx::query(&format!(
             "INSERT INTO wallets (id, org_id, name, chain, address, key_sealed, kek_id,
                                   created_by, seed_id, derivation_path)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING {WALLET_COLS}"
         ))
-        .bind(wallet_id)
+        .bind(a.wallet_id)
         .bind(org)
         .bind(&wname)
-        .bind(CHAIN_EVM)
-        .bind(address)
-        .bind(sealed)
+        .bind(a.chain.as_str())
+        .bind(&a.address)
+        .bind(&a.sealed)
         .bind(s.native.crypto.kek_id())
         .bind(created_by)
         .bind(seed_id)
-        .bind(path)
+        .bind(&a.path)
         .fetch_one(&mut *tx)
         .await;
         match w {
@@ -299,7 +371,8 @@ async fn create_seed(
             "words": word_count,
             "has_passphrase": has_passphrase,
             "first_address": first_address,
-            "accounts": accounts.iter().map(|(_, p, a, _)| json!({"path": p, "address": a}))
+            "accounts": accounts.iter()
+                .map(|a| json!({"chain": a.chain.as_str(), "path": a.path, "address": a.address}))
                 .collect::<Vec<_>>(),
         }),
     )
@@ -402,21 +475,23 @@ fn open_row(s: &WalletState, org: Uuid, row: &sqlx::postgres::PgRow) -> Result<S
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeriveAccount {
-    /// Account index on the BIP-44 path `m/44'/60'/0'/0/{index}`. Default: one past
-    /// the highest index already derived on that path.
+    /// The chain: `evm` (the default), `bitcoin`, `bitcoin-testnet`, `solana`,
+    /// `stellar` or `xrpl`.
+    #[serde(default)]
+    pub chain: Option<String>,
+    /// Account index on the chain's default path (for EVM, the BIP-44 path
+    /// `m/44'/60'/0'/0/{index}`). Default: one past the highest index already
+    /// derived on that path.
     #[serde(default)]
     pub index: Option<u32>,
-    /// Or any BIP-32 path, such as Ledger Live's `m/44'/60'/{n}'/0/0`.
+    /// Or any BIP-32 path, such as Ledger Live's `m/44'/60'/{n}'/0/0` (SLIP-10,
+    /// all steps hardened, for Solana and Stellar).
     #[serde(default)]
     pub path: Option<String>,
-    /// The wallet's name. Default `{seed name} #{index}` (or `{seed name} {path}`).
+    /// The wallet's name. Default `{seed name} #{index}` for EVM and
+    /// `{seed name} {chain} #{index}` otherwise (or `… {path}` for a custom path).
     #[serde(default)]
     pub name: Option<String>,
-}
-
-/// The index of a path on the default BIP-44 path, if it is on it.
-fn default_index(path: &str) -> Option<u32> {
-    path.strip_prefix("m/44'/60'/0'/0/")?.parse().ok()
 }
 
 async fn derive_account(
@@ -429,13 +504,17 @@ async fn derive_account(
         Ok(o) => o,
         Err(r) => return r,
     };
+    let chain = match Chain::parse(body.chain.as_deref().unwrap_or(wallet::CHAIN_EVM)) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     if body.index.is_some() && body.path.is_some() {
         return err(StatusCode::BAD_REQUEST, "give index or path, not both");
     }
     if body.index.is_some_and(|i| i > hd::MAX_INDEX) {
         return err(StatusCode::BAD_REQUEST, "index must be below 2^31");
     }
-    let custom = match body.path.as_deref().map(hd::parse_path) {
+    let custom = match body.path.as_deref().map(|p| hd::parse_path_for(chain, p)) {
         Some(Ok(p)) => Some(p),
         Some(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         None => None,
@@ -458,8 +537,8 @@ async fn derive_account(
     if row.get::<Option<DateTime<Utc>>, _>("archived_at").is_some() {
         return err(StatusCode::CONFLICT, "seed is archived");
     }
-    let paths: Vec<String> =
-        match sqlx::query_scalar("SELECT derivation_path FROM wallets WHERE seed_id = $1")
+    let all: Vec<(String, String)> =
+        match sqlx::query_as("SELECT chain, derivation_path FROM wallets WHERE seed_id = $1")
             .bind(id)
             .fetch_all(&mut *tx)
             .await
@@ -467,7 +546,12 @@ async fn derive_account(
             Ok(p) => p,
             Err(e) => return db_err(e),
         };
-    if paths.len() as i64 >= MAX_ACCOUNTS_PER_SEED {
+    let paths: Vec<&String> = all
+        .iter()
+        .filter(|(c, _)| c == chain.as_str())
+        .map(|(_, p)| p)
+        .collect();
+    if all.len() as i64 >= MAX_ACCOUNTS_PER_SEED {
         return err(StatusCode::CONFLICT, "this seed has too many accounts");
     }
     let path = match custom {
@@ -475,7 +559,7 @@ async fn derive_account(
         None => {
             let index = match body.index {
                 Some(i) => i,
-                None => match paths.iter().filter_map(|p| default_index(p)).max() {
+                None => match paths.iter().filter_map(|p| chain.default_index(p)).max() {
                     None => 0,
                     Some(i) if i >= hd::MAX_INDEX => {
                         return err(StatusCode::CONFLICT, "no account index is left")
@@ -483,14 +567,14 @@ async fn derive_account(
                     Some(i) => i + 1,
                 },
             };
-            match hd::parse_path(&hd::evm_path(index)) {
+            match hd::parse_path_for(chain, &chain.default_path(index)) {
                 Ok(p) => p,
                 Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
             }
         }
     };
     let path_str = path.to_string();
-    if paths.contains(&path_str) {
+    if paths.contains(&&path_str) {
         return err(
             StatusCode::CONFLICT,
             format!("account {path_str} is already derived"),
@@ -499,9 +583,10 @@ async fn derive_account(
     let seed_name: String = row.get("name");
     let wname = match &body.name {
         Some(n) => n.trim().to_owned(),
-        None => match default_index(&path_str) {
-            Some(i) => format!("{seed_name} #{i}"),
-            None => format!("{seed_name} {path_str}"),
+        None => match chain.default_index(&path_str) {
+            Some(i) => account_name(&seed_name, chain, i),
+            None if chain == Chain::Evm => format!("{seed_name} {path_str}"),
+            None => format!("{seed_name} {chain} {path_str}"),
         },
     };
 
@@ -512,10 +597,13 @@ async fn derive_account(
     let wallet_id = Uuid::new_v4();
     let crypto = s.native.crypto.clone();
     let derived = blocking(move || {
-        let key = seed.derive(&path)?;
+        let key = seed
+            .derive_keys(&[(chain, path)])?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("key derivation failed"))?;
         Ok((
-            key.address().to_string(),
-            wallet::seal_key(&crypto, org, wallet_id, &key)?,
+            key.address(chain)?,
+            wallet::seal_wallet_key(&crypto, org, wallet_id, chain, &key)?,
         ))
     })
     .await;
@@ -534,7 +622,7 @@ async fn derive_account(
     .bind(wallet_id)
     .bind(org)
     .bind(&wname)
-    .bind(CHAIN_EVM)
+    .bind(chain.as_str())
     .bind(&address)
     .bind(&sealed)
     .bind(s.native.crypto.kek_id())
@@ -563,7 +651,8 @@ async fn derive_account(
             id: Some(id),
             name: Some(&seed_name),
         },
-        json!({ "wallet_id": w.get::<Uuid, _>("id"), "path": path_str, "address": address }),
+        json!({ "wallet_id": w.get::<Uuid, _>("id"), "chain": chain.as_str(), "path": path_str,
+                "address": address }),
     )
     .await;
     (StatusCode::CREATED, Json(wallet_json(&w))).into_response()
@@ -711,7 +800,11 @@ async fn archive_seed(
 
 #[cfg(test)]
 mod tests {
-    use super::default_index;
+    use crate::wallet::chain::Chain;
+
+    fn default_index(p: &str) -> Option<u32> {
+        Chain::Evm.default_index(p)
+    }
 
     #[test]
     fn default_path_indices() {

@@ -1,0 +1,219 @@
+{
+  "secp_key": "4646464646464646464646464646464646464646464646464646464646464646",
+  "ed_key": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "seed_accounts": [
+    {
+      "chain": "bitcoin",
+      "path": "m/84'/0'/0'/0/0",
+      "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+    },
+    {
+      "chain": "bitcoin-testnet",
+      "path": "m/84'/1'/0'/0/0",
+      "address": "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl"
+    },
+    {
+      "chain": "xrpl",
+      "path": "m/44'/144'/0'/0/0",
+      "address": "rHsMGQEkVNJmpGWs8XUBoTBiAAbwxZN5v3"
+    },
+    {
+      "chain": "solana",
+      "path": "m/44'/501'/0'/0'",
+      "address": "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk"
+    },
+    {
+      "chain": "stellar",
+      "path": "m/44'/148'/0'",
+      "address": "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX"
+    },
+    {
+      "chain": "bitcoin",
+      "path": "m/84'/0'/0'/0/1",
+      "address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+    },
+    {
+      "chain": "bitcoin-testnet",
+      "path": "m/84'/1'/0'/0/1",
+      "address": "tb1qd7spv5q28348xl4myc8zmh983w5jx32cjhkn97"
+    },
+    {
+      "chain": "xrpl",
+      "path": "m/44'/144'/0'/0/1",
+      "address": "r3AgF9mMBFtaLhKcg96weMhbbEFLZ3mx17"
+    },
+    {
+      "chain": "solana",
+      "path": "m/44'/501'/1'/0'",
+      "address": "Hh8QwFUA6MtVu1qAoq12ucvFHNwCcVTV7hpWjeY1Hztb"
+    },
+    {
+      "chain": "stellar",
+      "path": "m/44'/148'/1'",
+      "address": "GDVSYYTUAJ3ACHTPQNSTQBDQ4LDHQCMNY4FCEQH5TJUMSSLWQSTG42MV"
+    },
+    {
+      "chain": "bitcoin",
+      "path": "m/84'/0'/0'/0/2",
+      "address": "bc1qp59yckz4ae5c4efgw2s5wfyvrz0ala7rgvuz8z"
+    },
+    {
+      "chain": "bitcoin-testnet",
+      "path": "m/84'/1'/0'/0/2",
+      "address": "tb1qxdyjf6h5d6qxap4n2dap97q4j5ps6ua8sll0ct"
+    },
+    {
+      "chain": "xrpl",
+      "path": "m/44'/144'/0'/0/2",
+      "address": "r4Sh61HP7nxB6mQxXSSeN2DCkG3sTrzb2c"
+    },
+    {
+      "chain": "solana",
+      "path": "m/44'/501'/2'/0'",
+      "address": "7WktogJEd2wQ9eH2oWusmcoFTgeYi6rS632UviTBJ2jm"
+    },
+    {
+      "chain": "stellar",
+      "path": "m/44'/148'/2'",
+      "address": "GBFPWBTN4AXHPWPTQVQBP4KRZ2YVYYOGRMV2PEYL2OBPPJDP7LECEVHR"
+    }
+  ],
+  "keys": {
+    "bitcoin": {
+      "address": "bc1qhkfq3zahaqkkzx5mjnamwjsfpq2jk7z00ppggv",
+      "export": "KyaKF5JS1JqP8iGWt6LXyzYjPsbTjPK5BCUajn9aNp788rhK19nq"
+    },
+    "bitcoin-testnet": {
+      "address": "tb1qhkfq3zahaqkkzx5mjnamwjsfpq2jk7z0986mnl",
+      "export": "cPwJhzJHSNXeJ9jnGW9fMK3o26tsPqQmFEd3rCc5svm8Pbp5ujKd"
+    },
+    "solana": {
+      "address": "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
+      "export": "49W385L4rePHy6PAaQUovbD2aacgN4HsKXSMeUzRg4fmwXszN91JuMFrQRj3vMDpZuRF3ZknQBuRBoWQJEfXstMw"
+    },
+    "stellar": {
+      "address": "GDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRVHUR",
+      "export": "SCOWDMM5576VUYF2QRFPJEXMFTCEISOFNF5TE2IZOA52YAY4VZ7WBQNO"
+    },
+    "xrpl": {
+      "address": "rJHMeqKu8Ep7Fazx8MQG6JunaafBXz93YQ",
+      "export": "4646464646464646464646464646464646464646464646464646464646464646"
+    },
+    "xrpl_family_seed": {
+      "seed": "sp5fghtJtpUorTwvof1NpDXAzNwf5",
+      "address": "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1",
+      "private_key": "D78B9735C3F26501C7337B8A5727FD53A6EFDBC6AA55984F098488561F985E23"
+    }
+  },
+  "bitcoin_tx": {
+    "request": {
+      "inputs": [
+        {
+          "txid": "9f96ade4b41d5433f4eda31e1738ec2b36f6e7d1420d94a6af99801a88f7f7ff",
+          "vout": 0,
+          "amount": 120000
+        },
+        {
+          "txid": "8ac60eb9575db5b2d987e29f301b5b819ea83a5c6579d282d189cc04b8e151ef",
+          "vout": 1,
+          "amount": 30000
+        }
+      ],
+      "outputs": [
+        {
+          "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+          "amount": 100000
+        },
+        {
+          "address": "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+          "amount": 20000
+        },
+        {
+          "address": "bc1qhkfq3zahaqkkzx5mjnamwjsfpq2jk7z00ppggv",
+          "amount": 29000
+        }
+      ],
+      "locktime": 850000
+    },
+    "raw_transaction": "02000000000102fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f0000000000fdffffffef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a0100000000fdffffff03a086010000000000160014751e76e8199196d454941c45d1b3a323f1433bd6204e00000000000017a914b472a266d0bd89c13706a4132ccfb16f7c3b9fcb874871000000000000160014bd92088bb7e82d611a9b94fbb74a0908152b784f02473044022047ac30fdbf2db57ce4f350b0cee722f1d8a51d5aa04c25f0829eef94b194862802203d83200f0f3dcf1192beadc9e4d88435cdcdbeb805bacded2224fd5f522e24fc0121024bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382024730440220288e00c2ffcdf19f8824840cf08e35f6910f13bade38ba16586f158cff7009e1022022932f9d4c7d01304eea9c75caf15268b1f5838edec51440dc747598cabf8ad00121024bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb49338250f80c00",
+    "txid": "fc883a0dd407d9bc33810a67db4e0fd8ae9e35bfdce7dadd36f5199207302050",
+    "fee": 1000
+  },
+  "bitcoin_message": {
+    "message": "secretd signs this",
+    "signature": "J/LX2JsOjGauHlf2qhV4Lf758aVkR+NtYIuv2hwiXPziDUTKoxy0tk0T4oLv6vSSqWDxM/sv8X/sItS/oQUpk0w="
+  },
+  "solana_tx": {
+    "request": {
+      "to": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+      "lamports": 1234567,
+      "recent_blockhash": "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k"
+    },
+    "transaction": "AVbgmRkzzDFPWDyyJZN4vwGWnnlEmlZHrFhTeuFuMpj5h6mSfWq3jpBEi9oHkEOnylIy6SOfmVHVnHJmHSpbbw0BAAED11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURp+jAiHYL/eHd3PMsF/IJuCQu5SqvEx+s2I0OosbQsG8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAxJrndgN4IFTxep3s6kO0ROug7bEsbx0xxuDkqEvwUusBAgIAAQwCAAAAh9YSAAAAAAA=",
+    "signature": "2jk81378TkqH4GkDEcCzDyCFgXoBeH7TCK29D9cuRB965JKQ8EWvvybi45TC3t2VE8Jxd2xBQ9m4azVNQjJDGhtg"
+  },
+  "solana_tx_priority": {
+    "request": {
+      "to": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+      "lamports": 1234567,
+      "recent_blockhash": "EETubP5AKHgjPAhzPAFcb8BAY1hMH639CWCFTqi3hq1k",
+      "compute_unit_price": 2500,
+      "compute_unit_limit": 1000
+    },
+    "transaction": "AXaOM3ytFlTn9FaSUVe8/E+alWPeGvBYWrAZO5q9cEdUMZun+1G3sKWes1RmwwtrvlGI6kRiSIOtKuK/gc3u/gcBAAIE11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURp+jAiHYL/eHd3PMsF/IJuCQu5SqvEx+s2I0OosbQsG8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwZGb+UhFzL/7K26csOb57yM5bvF9xJrLEObOkAAAADEmud2A3ggVPF6nezqQ7RE66DtsSxvHTHG4OSoS/BS6wMDAAUC6AMAAAMACQPECQAAAAAAAAICAAEMAgAAAIfWEgAAAAAA",
+    "signature": "3NUhgcgwAQbzhL4aN5YEnYkhNHivGFNoivbYi5DH7iXJfXdNfs4qb1M1xMVc9T8h1HntPVsj9R8qtaLi2j7G5pAJ"
+  },
+  "solana_message": {
+    "message": "Sign in to example.com\nNonce: 42",
+    "signature": "5zmdRjWcBwh6d4qGjvuY2Lf5MaDXuDip6XbHHyjNkSbCDZ7Rnrc5QXJwcTcuhkVxUtWbvgKbzKWCsifQC37JkF7i"
+  },
+  "stellar_tx": {
+    "request": {
+      "network": "public",
+      "to": "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
+      "amount": "123456789",
+      "sequence": "5000000000001",
+      "fee": 200,
+      "create_account": false,
+      "memo": {
+        "text": "invoice 7"
+      },
+      "valid_until": 1900000000
+    },
+    "envelope_xdr": "AAAAAgAAAADXWpgBgrEKt9VL/tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAMgAAASMJzlQAQAAAAEAAAAAAAAAAAAAAABxP7MAAAAAAQAAAAlpbnZvaWNlIDcAAAAAAAABAAAAAAAAAAEAAAAA43JoMKC2DLX1LIRM/81O7WXrpcFV6JsmQRVick5x5UQAAAAAAAAAAAdbzRUAAAAAAAAAAfcHURoAAABAS2k+9YbNBySzPRwl/SA8A2SrUXNERi1pDmWVp2moh2usAziMqPSDWGAhznkFHB/WhTenB5aroLf07ua+JK+KDg==",
+    "hash": "f408e724860ff63a95bcd510c4c9f173bea14f474a6f95a8d12ca73015183cd7"
+  },
+  "stellar_create": {
+    "request": {
+      "network": "testnet",
+      "to": "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
+      "amount": "25000000",
+      "sequence": "5000000000001",
+      "fee": 200,
+      "create_account": true,
+      "memo": {
+        "id": "123456789"
+      },
+      "valid_until": 1900000000
+    },
+    "envelope_xdr": "AAAAAgAAAADXWpgBgrEKt9VL/tPJZAc6DuFy89qmIyWvAhpo9wdRGgAAAMgAAASMJzlQAQAAAAEAAAAAAAAAAAAAAABxP7MAAAAAAgAAAAAHW80VAAAAAQAAAAAAAAAAAAAAAONyaDCgtgy19SyETP/NTu1l66XBVeibJkEVYnJOceVEAAAAAAF9eEAAAAAAAAAAAfcHURoAAABA6lwLXadJXuQ4tBRuGzx9HHWrC8k8Xmf/udp1nBY5eFpWMrSqzuGvP1D46KQkjwMXdMOPa3Ue9+TiDNS9hZ45Dg==",
+    "hash": "5a76ce4ae0a8912e31df594d350ab59a847c86810c69418ecb8cded456deb893"
+  },
+  "stellar_message": {
+    "message": "Hello, World!",
+    "signature": "JCteLqeX9fac++6LJlHE77aMPP5bnqO7GvUNw65AAUHMf9Nontsr9ZBsjoRWUjpzI4fvYQJR4n+iwPhaVl6+Dg=="
+  },
+  "xrpl_tx": {
+    "request": {
+      "to": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "amount": "25000000",
+      "fee": "12",
+      "sequence": 77,
+      "last_ledger_sequence": 95000000,
+      "destination_tag": 31337
+    },
+    "tx_blob": "120000240000004D2E00007A69201B05A995C06140000000017D784068400000000000000C7321024BC2A31265153F07E70E0BAB08724E6B85E217F8CD628CEB62974247BB493382744630440220727B7ABB51594B0F4A7DAD7AED30A2654FEC73B7E8A0C89B571FC06C7EC2E696022012E57CAEED352506812505F5186D20CD2FFFBA350B2C221F3900CEF8B530D44E8114BD92088BB7E82D611A9B94FBB74A0908152B784F8314B5F762798A53D543A014CAF8B297CFF8F2F937E8",
+    "hash": "E1DB9808F904E0A81EF002936C5DB07908C45D4FA5384A4C547505F16467039B"
+  }
+}

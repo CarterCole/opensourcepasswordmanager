@@ -9,6 +9,11 @@
 //!   granted to them and ask for a transaction or message to be signed. They never
 //!   receive the key: secretd checks the grant's limits, signs, and returns only
 //!   the signature or signed transaction. Broadcasting it is up to the agent.
+//!
+//! A wallet is on one chain (see [`Chain`]): EVM, Bitcoin, Solana, Stellar or the
+//! XRP Ledger. Its grants' limits, and what an agent sends to have signed, take
+//! that chain's shape: EIP-1559 fields and wei for EVM, the chain's own fields and
+//! smallest unit for the others.
 
 // Handlers return a ready `Response` as the error of their small helpers.
 #![allow(clippy::result_large_err)]
@@ -34,9 +39,10 @@ use crate::auth::kith::{AgentPrincipal, KithAgentVerifier};
 use crate::auth::{Claims, KeyScope};
 use crate::wallet::{
     self,
-    evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx, EvmKey},
-    policy::{parse_amount, Checked, Delegate, Limits},
-    CHAIN_EVM,
+    chain::{Chain, WalletKey},
+    evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx},
+    native::{self, NativeTx},
+    policy::{parse_amount, Checked, Delegate, GrantLimits, NativeSpend},
 };
 
 /// Largest `data` a delegate may have signed (a contract call's calldata).
@@ -172,6 +178,15 @@ pub(super) fn wallet_json(r: &sqlx::postgres::PgRow) -> Value {
     })
 }
 
+/// The chain of a wallet row.
+pub(super) fn chain_of(r: &sqlx::postgres::PgRow) -> Result<Chain, Response> {
+    let c: String = r.get("chain");
+    Chain::parse(&c).map_err(|_| {
+        tracing::error!("wallet with unknown chain {c:?}");
+        err(StatusCode::INTERNAL_SERVER_ERROR, "unknown chain")
+    })
+}
+
 pub(super) const WALLET_COLS: &str =
     "id, name, chain, address, created_at, archived_at, seed_id, derivation_path";
 
@@ -181,10 +196,12 @@ pub(super) const WALLET_COLS: &str =
 #[serde(deny_unknown_fields)]
 pub struct CreateWallet {
     pub name: String,
-    /// `evm` (the default).
+    /// `evm` (the default), `bitcoin`, `bitcoin-testnet`, `solana`, `stellar` or
+    /// `xrpl`.
     #[serde(default)]
     pub chain: Option<String>,
-    /// Import this key (64 hex digits). A new key is generated when absent.
+    /// Import this key, in the chain's usual export format (see
+    /// [`WalletKey::import`]). A new key is generated when absent.
     #[serde(default)]
     pub private_key: Option<String>,
 }
@@ -207,21 +224,26 @@ async fn create_wallet(
     if name.is_empty() || name.len() > 128 {
         return err(StatusCode::BAD_REQUEST, "name must be 1 to 128 characters");
     }
-    if body.chain.as_deref().is_some_and(|c| c != CHAIN_EVM) {
-        return err(StatusCode::BAD_REQUEST, "chain must be \"evm\"");
-    }
+    let chain = match Chain::parse(body.chain.as_deref().unwrap_or(wallet::CHAIN_EVM)) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
     let imported = body.private_key.is_some();
     let key = match body.private_key.as_deref() {
-        Some(k) => match EvmKey::from_hex(k) {
+        // Import errors never repeat the key.
+        Some(k) => match WalletKey::import(chain, k) {
             Ok(k) => k,
             Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
         },
-        None => EvmKey::generate(),
+        None => WalletKey::generate(chain.curve()),
     };
-    let address = key.address().to_string();
+    let address = match key.address(chain) {
+        Ok(a) => a,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     // The id is chosen here so the sealed key can be bound to it.
     let wallet_id = Uuid::new_v4();
-    let sealed = match wallet::seal_key(&s.native.crypto, org, wallet_id, &key) {
+    let sealed = match wallet::seal_wallet_key(&s.native.crypto, org, wallet_id, chain, &key) {
         Ok(b) => b,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -235,7 +257,7 @@ async fn create_wallet(
     .bind(wallet_id)
     .bind(org)
     .bind(name)
-    .bind(CHAIN_EVM)
+    .bind(chain.as_str())
     .bind(&address)
     .bind(&sealed)
     .bind(s.native.crypto.kek_id())
@@ -255,7 +277,7 @@ async fn create_wallet(
                     id: Some(id),
                     name: Some(name),
                 },
-                json!({ "chain": CHAIN_EVM, "address": address, "imported": imported }),
+                json!({ "chain": chain.as_str(), "address": address, "imported": imported }),
             )
             .await;
             (StatusCode::CREATED, Json(wallet_json(&r))).into_response()
@@ -427,21 +449,25 @@ async fn export_key(
         Err(r) => return r,
     };
     let address: String = row.get("address");
-    let same = Address::parse(&body.confirm_address)
-        .ok()
-        .zip(Address::parse(&address).ok())
-        .is_some_and(|(a, b)| a == b);
+    let chain = match chain_of(&row) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let same = chain
+        .normalize_address(&body.confirm_address)
+        .is_ok_and(|a| a == address);
     if !same {
         return err(
             StatusCode::BAD_REQUEST,
             "confirm_address must be this wallet's address",
         );
     }
-    let key = match wallet::open_key(
+    let key = match wallet::open_wallet_key(
         &s.native.crypto,
         &row.get::<Vec<u8>, _>("key_sealed"),
         org,
         id,
+        chain,
         &address,
     ) {
         Ok(k) => k,
@@ -467,10 +493,14 @@ async fn export_key(
         json!({ "address": address }),
     )
     .await;
-    let hex = zeroize::Zeroizing::new(format!("0x{}", hex_encode(&key.secret_bytes())));
+    let exported = match key.export(chain) {
+        Ok(k) => k,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "address": address, "private_key": hex.as_str() })),
+        Json(json!({ "address": address, "chain": chain.as_str(),
+                     "private_key": exported.as_str() })),
     )
         .into_response()
 }
@@ -479,7 +509,9 @@ async fn export_key(
 #[serde(deny_unknown_fields)]
 pub struct CreateGrant {
     pub delegate: Delegate,
-    pub limits: Limits,
+    /// In the shape for the wallet's chain: [`wallet::policy::Limits`] for EVM,
+    /// [`wallet::policy::NativeLimits`] for the others.
+    pub limits: Value,
     #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -523,11 +555,7 @@ async fn create_grant(
         Ok(o) => o,
         Err(r) => return r,
     };
-    if let Err(e) = body
-        .delegate
-        .validate()
-        .and_then(|_| body.limits.validate())
-    {
+    if let Err(e) = body.delegate.validate() {
         return err(StatusCode::BAD_REQUEST, e.to_string());
     }
     if body.expires_at.is_some_and(|e| e <= Utc::now()) {
@@ -543,6 +571,14 @@ async fn create_grant(
     if row.get::<Option<DateTime<Utc>>, _>("archived_at").is_some() {
         return err(StatusCode::CONFLICT, "wallet is archived");
     }
+    let chain = match chain_of(&row) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let checked = match GrantLimits::parse(chain, body.limits) {
+        Ok(l) => l,
+        Err(e) => return err(StatusCode::BAD_REQUEST, format!("limits: {e}")),
+    };
     let live: i64 = match sqlx::query_scalar(
         "SELECT COUNT(*) FROM wallet_grants WHERE wallet_id = $1 AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > NOW())",
@@ -559,7 +595,7 @@ async fn create_grant(
     }
 
     let delegate = serde_json::to_value(&body.delegate).unwrap_or(Value::Null);
-    let limits = serde_json::to_value(&body.limits).unwrap_or(Value::Null);
+    let limits = serde_json::to_value(&checked).unwrap_or(Value::Null);
     let inserted = sqlx::query(&format!(
         "INSERT INTO wallet_grants (wallet_id, issuer, subject, delegate, limits, note, created_by, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -761,22 +797,25 @@ struct GrantRow {
     wallet_id: Uuid,
     org_id: Uuid,
     wallet_name: String,
+    chain: Chain,
     address: String,
     key_sealed: Vec<u8>,
     delegate: Delegate,
-    limits: Limits,
+    limits: GrantLimits,
     expires_at: Option<DateTime<Utc>>,
 }
 
 fn parse_grant(r: &sqlx::postgres::PgRow) -> Option<GrantRow> {
     // A grant that no longer parses (a format change) grants nothing.
     let delegate: Delegate = serde_json::from_value(r.get("delegate")).ok()?;
-    let limits: Limits = serde_json::from_value(r.get("limits")).ok()?;
+    let chain = Chain::parse(r.get("chain")).ok()?;
+    let limits = GrantLimits::stored(chain, r.get("limits"))?;
     Some(GrantRow {
         id: r.get("id"),
         wallet_id: r.get("wallet_id"),
         org_id: r.get("org_id"),
         wallet_name: r.get("name"),
+        chain,
         address: r.get("address"),
         key_sealed: r.get("key_sealed"),
         delegate,
@@ -786,7 +825,7 @@ fn parse_grant(r: &sqlx::postgres::PgRow) -> Option<GrantRow> {
 }
 
 const LIVE_GRANTS: &str = "SELECT g.id, g.wallet_id, g.delegate, g.limits, g.expires_at,
-            w.org_id, w.name, w.address, w.key_sealed
+            w.org_id, w.name, w.chain, w.address, w.key_sealed
      FROM wallet_grants g JOIN wallets w ON w.id = g.wallet_id
      WHERE g.issuer = $1 AND g.subject = $2
        AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > NOW())
@@ -812,7 +851,7 @@ async fn agent_list_wallets(State(s): State<WalletState>, headers: HeaderMap) ->
                     json!({
                         "id": g.wallet_id,
                         "name": g.wallet_name,
-                        "chain": CHAIN_EVM,
+                        "chain": g.chain.as_str(),
                         "address": g.address,
                         "grant": { "id": g.id, "limits": g.limits, "expires_at": g.expires_at },
                     })
@@ -869,11 +908,38 @@ impl SignTransaction {
     }
 }
 
-/// What an agent wants signed.
+/// What an agent wants signed: a transaction (in the shape for the wallet's
+/// chain, parsed once the wallet is known) or a message.
 enum Request {
-    Tx(Eip1559Tx),
+    Tx(Value),
     Message(Vec<u8>),
 }
+
+/// A request parsed for the wallet's chain.
+enum Parsed {
+    Evm(Eip1559Tx),
+    Native(NativeTx, NativeSpend),
+    Message(Vec<u8>),
+}
+
+fn parse_request(chain: Chain, own: &str, req: Request) -> anyhow::Result<Parsed> {
+    Ok(match req {
+        Request::Message(m) => {
+            native::check_message(chain, &m)?;
+            Parsed::Message(m)
+        }
+        Request::Tx(v) if chain == Chain::Evm => {
+            Parsed::Evm(serde_json::from_value::<SignTransaction>(v)?.into_tx()?)
+        }
+        Request::Tx(v) => {
+            let t = NativeTx::parse(chain, own, v)?;
+            let spend = t.spend(own);
+            Parsed::Native(t, spend)
+        }
+    })
+}
+
+const MISMATCH: &str = "this grant's limits are not for this wallet's chain";
 
 /// Pick the caller's grant on the wallet, check it allows `req`, sign, and record
 /// it. Runs in one database transaction holding the grant rows, so two requests
@@ -911,13 +977,20 @@ async fn sign_for_agent(
             "no wallet granted to you with that id",
         );
     }
+    // Every grant here is on the one wallet, so on one chain.
+    let chain = grants[0].chain;
+    let own = grants[0].address.clone();
+    let req = match parse_request(chain, &own, req) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
 
     // The first grant that allows it.
     let mut refusal = String::new();
     let mut chosen: Option<(&GrantRow, Checked)> = None;
     for g in &grants {
-        let verdict = match &req {
-            Request::Tx(t) => {
+        let verdict = match (&req, &g.limits) {
+            (Parsed::Evm(t), GrantLimits::Evm(limits)) => {
                 // The grant rows are locked above, so these sums cannot go stale
                 // before this request's row is written.
                 let spent = match sum_24h(
@@ -932,7 +1005,7 @@ async fn sign_for_agent(
                     Ok(v) => v,
                     Err(e) => return db_err(e),
                 };
-                let token_spent = match g.limits.token_for(t) {
+                let token_spent = match limits.token_for(t) {
                     None => 0,
                     Some(tok) => match sum_24h(
                         &mut tx,
@@ -948,12 +1021,31 @@ async fn sign_for_agent(
                         Err(e) => return db_err(e),
                     },
                 };
-                g.limits.check_tx(t, spent, token_spent)
+                limits.check_tx(t, spent, token_spent)
             }
-            Request::Message(_) => g.limits.check_message().map(|_| Checked {
+            (Parsed::Native(_, spend), GrantLimits::Native(limits)) => {
+                let spent = match sum_24h(
+                    &mut tx,
+                    "SELECT COALESCE(SUM(cost_wei), 0)::text FROM wallet_signatures
+                     WHERE grant_id = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+                    g.id,
+                    None,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => return db_err(e),
+                };
+                limits.check(spend, spent).map(|_| Checked {
+                    cost_wei: spend.cost,
+                    token: None,
+                })
+            }
+            (Parsed::Message(_), limits) => limits.check_message().map(|_| Checked {
                 cost_wei: 0,
                 token: None,
             }),
+            _ => Err(wallet::policy::Denied(MISMATCH.into())),
         };
         match verdict {
             Ok(c) => {
@@ -989,11 +1081,12 @@ async fn sign_for_agent(
         return err(StatusCode::FORBIDDEN, refusal);
     };
 
-    let key = match wallet::open_key(
+    let key = match wallet::open_wallet_key(
         &s.native.crypto,
         &g.key_sealed,
         g.org_id,
         g.wallet_id,
+        chain,
         &g.address,
     ) {
         Ok(k) => k,
@@ -1015,47 +1108,12 @@ async fn sign_for_agent(
             "amount": u.counted.to_string(),
         })
     });
-    let (kind, mut body, record) = match &req {
-        Request::Tx(t) => {
-            let signed = match key.sign_eip1559(t) {
-                Ok(x) => x,
-                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            };
-            let hash = format!("0x{}", hex_encode(&signed.hash));
-            (
-                "transaction",
-                json!({
-                    "raw_transaction": format!("0x{}", hex_encode(&signed.raw)),
-                    "hash": hash,
-                    "from": g.address,
-                    "cost_wei": cost.to_string(),
-                    "grant_id": g.id,
-                }),
-                (
-                    Some(t.chain_id as i64),
-                    Some(t.to.to_string()),
-                    Some(t.value.to_string()),
-                    Some(hash),
-                ),
-            )
-        }
-        Request::Message(m) => {
-            let sig = match key.sign_message(m) {
-                Ok(x) => x,
-                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            };
-            (
-                "message",
-                json!({
-                    "signature": format!("0x{}", hex_encode(&sig)),
-                    "address": g.address,
-                    "grant_id": g.id,
-                }),
-                (None, None, None, None),
-            )
-        }
-    };
+    let signed = sign_parsed(&key, chain, g, &req, cost);
     drop(key);
+    let (kind, mut body, record) = match signed {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     if let Some(t) = &token {
         body["token"] = t.clone();
     }
@@ -1095,6 +1153,10 @@ async fn sign_for_agent(
     if let Err(e) = tx.commit().await {
         return db_err(e);
     }
+    let network = match &req {
+        Parsed::Native(_, spend) => spend.network,
+        _ => None,
+    };
     audit::record(
         &s.native.pool,
         Some(g.org_id),
@@ -1109,12 +1171,88 @@ async fn sign_for_agent(
             id: Some(wallet_id),
             name: Some(&g.wallet_name),
         },
-        json!({ "agent": who, "grant_id": g.id, "chain_id": chain_id, "to": to,
-                "value_wei": value, "cost_wei": cost.to_string(), "tx_hash": hash,
+        json!({ "agent": who, "grant_id": g.id, "chain": chain.as_str(), "network": network,
+                "chain_id": chain_id, "to": to, "value_wei": value,
+                "cost_wei": cost.to_string(), "tx_hash": hash,
                 "token": token, "grant_expires_at": g.expires_at }),
     )
     .await;
     (StatusCode::OK, Json(body)).into_response()
+}
+
+/// What [`sign_parsed`] gives: the record's kind, the response body, and the
+/// record's `(chain_id, to, value, hash)`.
+type SignedParts = (
+    &'static str,
+    Value,
+    (Option<i64>, Option<String>, Option<String>, Option<String>),
+);
+
+/// Sign a checked request with the wallet's key.
+fn sign_parsed(
+    key: &WalletKey,
+    chain: Chain,
+    g: &GrantRow,
+    req: &Parsed,
+    cost: u128,
+) -> anyhow::Result<SignedParts> {
+    Ok(match req {
+        Parsed::Evm(t) => {
+            let signed = key.secp()?.sign_eip1559(t)?;
+            let hash = format!("0x{}", hex_encode(&signed.hash));
+            (
+                "transaction",
+                json!({
+                    "raw_transaction": format!("0x{}", hex_encode(&signed.raw)),
+                    "hash": hash,
+                    "from": g.address,
+                    "cost_wei": cost.to_string(),
+                    "grant_id": g.id,
+                }),
+                (
+                    Some(t.chain_id as i64),
+                    Some(t.to.to_string()),
+                    Some(t.value.to_string()),
+                    Some(hash),
+                ),
+            )
+        }
+        Parsed::Native(t, spend) => {
+            let signed = t.sign(key)?;
+            let mut body = signed.body;
+            body["chain"] = json!(chain.as_str());
+            body["from"] = json!(g.address);
+            body["cost"] = json!(cost.to_string());
+            body["unit"] = json!(chain.unit());
+            body["grant_id"] = json!(g.id);
+            (
+                "transaction",
+                body,
+                (
+                    None,
+                    Some(spend.recipients.join(",")),
+                    Some(spend.value.to_string()),
+                    Some(signed.hash),
+                ),
+            )
+        }
+        Parsed::Message(m) => {
+            let signature = match chain {
+                Chain::Evm => format!("0x{}", hex_encode(&key.secp()?.sign_message(m)?)),
+                _ => native::sign_message(chain, key, m)?,
+            };
+            (
+                "message",
+                json!({
+                    "signature": signature,
+                    "address": g.address,
+                    "chain": chain.as_str(),
+                    "grant_id": g.id,
+                }),
+                (None, None, None, None),
+            )
+        }
+    })
 }
 
 /// A 24-hour total from `wallet_signatures`, as a `u128`. A total that does not fit
@@ -1137,17 +1275,13 @@ async fn agent_sign_transaction(
     State(s): State<WalletState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Json(body): Json<SignTransaction>,
+    Json(body): Json<Value>,
 ) -> Response {
     let p = match agent(&s, &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let tx = match body.into_tx() {
-        Ok(t) => t,
-        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    sign_for_agent(&s, &p, id, Request::Tx(tx)).await
+    sign_for_agent(&s, &p, id, Request::Tx(body)).await
 }
 
 #[derive(Deserialize)]

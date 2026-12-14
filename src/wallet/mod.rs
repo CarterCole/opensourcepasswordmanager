@@ -1,25 +1,38 @@
 //! Crypto wallets held in secretd and signed with on a delegate's behalf.
 //!
+//! - [`chain`]: the chains a wallet can be for, and keys on either curve.
 //! - [`evm`]: secp256k1 keys, addresses, EIP-1559 transactions, EIP-191 messages.
+//! - [`btc`]: Bitcoin P2WPKH (BIP-84) transactions and BIP-137 messages.
+//! - [`sol`]: Solana SOL transfers and off-chain messages.
+//! - [`xlm`]: Stellar XLM payments and SEP-53 messages.
+//! - [`xrp`]: XRP Ledger XRP payments.
+//! - [`native`]: one interface over the non-EVM chains, for the agent API.
 //! - [`erc20`]: ERC-20 calls, decoded so grants can cap token amounts.
 //! - [`hd`]: seed-phrase wallets, BIP-39 mnemonics and BIP-32/BIP-44 derivation.
 //! - [`policy`]: who a grant is for (a Kith agent identity) and what it may sign.
 //!
 //! A wallet's key is sealed under the KEK at rest. It is opened only to sign, after
 //! the grant's limits have been checked, and is never returned to a delegate.
+pub mod btc;
+pub mod chain;
 pub mod erc20;
 pub mod evm;
 pub mod hd;
+pub mod native;
 pub mod policy;
+pub mod sol;
+pub mod xlm;
+pub mod xrp;
 
 use anyhow::{bail, Result};
 
 use crate::core::{crypto::seal_context, CryptoEngine};
+use chain::{Chain, WalletKey};
 use evm::{hex_encode, Address, EvmKey};
 use hd::Seed;
 use uuid::Uuid;
 
-/// The chains a wallet can be for. Only EVM chains today.
+/// The name of the EVM chain (see [`Chain`] for all of them).
 pub const CHAIN_EVM: &str = "evm";
 
 /// What a wallet's sealed key is bound to: the organization, the wallet's row and
@@ -63,6 +76,60 @@ pub fn open_key(
     );
     let key = EvmKey::from_bytes(&bytes)?;
     if key.address() != address {
+        bail!("the sealed key does not belong to this wallet");
+    }
+    Ok(key)
+}
+
+/// What a wallet's sealed key is bound to, on any chain. For EVM this is
+/// [`key_context`], unchanged, so keys sealed before other chains existed still
+/// open. Other chains name the chain too, and their address in canonical form.
+pub fn wallet_key_context(
+    org_id: Uuid,
+    wallet_id: Uuid,
+    chain: Chain,
+    address: &str,
+) -> Result<Vec<u8>> {
+    Ok(match chain {
+        Chain::Evm => key_context(org_id, wallet_id, &Address::parse(address)?),
+        _ => seal_context(
+            &format!("wallets.key:{org_id}:{chain}:{address}"),
+            wallet_id,
+        ),
+    })
+}
+
+/// Seal a key for a wallet on `chain`, bound to its record.
+pub fn seal_wallet_key(
+    crypto: &CryptoEngine,
+    org_id: Uuid,
+    wallet_id: Uuid,
+    chain: Chain,
+    key: &WalletKey,
+) -> Result<Vec<u8>> {
+    let address = key.address(chain)?;
+    crypto.seal_bound(
+        &key.secret_bytes(),
+        &wallet_key_context(org_id, wallet_id, chain, &address)?,
+    )
+}
+
+/// Open a wallet's sealed key on `chain`. It must have been sealed for this
+/// organization, wallet and address, and must still be the key of that address.
+pub fn open_wallet_key(
+    crypto: &CryptoEngine,
+    sealed: &[u8],
+    org_id: Uuid,
+    wallet_id: Uuid,
+    chain: Chain,
+    address: &str,
+) -> Result<WalletKey> {
+    let bytes = zeroize::Zeroizing::new(crypto.open_bound(
+        sealed,
+        &wallet_key_context(org_id, wallet_id, chain, address)?,
+    )?);
+    let key = WalletKey::from_secret(chain.curve(), &bytes)?;
+    if key.address(chain)? != address {
         bail!("the sealed key does not belong to this wallet");
     }
     Ok(key)
