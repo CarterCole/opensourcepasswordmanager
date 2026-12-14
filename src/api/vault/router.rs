@@ -56,7 +56,7 @@ pub fn vault_router(state: VaultState) -> Router {
     // handler.
     let ns_layer = middleware::from_fn_with_state(state.clone(), resolve_namespace);
     let auth_layer = middleware::from_fn_with_state(state.clone(), require_vault_token);
-    let policy_layer = middleware::from_fn(enforce_policy);
+    let policy_layer = middleware::from_fn_with_state(state.clone(), enforce_policy);
     let protected = auth_layer.layer(ns_layer.layer(policy_layer.layer(protected)));
 
     // Unauthenticated routes: health, and the cookie-session login/logout used by

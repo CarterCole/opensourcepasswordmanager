@@ -582,8 +582,14 @@ async fn sign_in_with_kith() {
     let r = get_req(&gated, &cb, Some(&cookie)).await;
     assert_eq!(r.location, "/ui/login?oidc=ok");
     let claims = session_of(&gated, &r);
-    assert_eq!(claims.roles, ["owner"]);
-    assert_eq!(claims.exp - claims.iat, 12 * 3600);
+    // The mapped role, then the person's own personal scope (no folder grants here).
+    assert_eq!(claims.roles.first().map(String::as_str), Some("owner"));
+    let personal = format!(
+        "read,list,create,update,delete,destroy secret/personal/{}/*",
+        claims.sub
+    );
+    assert_eq!(claims.roles, ["owner".to_string(), personal]);
+    assert_eq!(claims.exp - claims.iat, 3600);
     assert_eq!(user_count(&gated, &new).await, 1);
     // No verified email is needed: membership is enough. An unverified address is
     // ignored, so claiming someone else's never reaches their account.

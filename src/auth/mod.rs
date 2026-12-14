@@ -1,5 +1,6 @@
 pub mod apikey;
 pub mod email;
+pub mod grants;
 pub mod keyscope;
 pub mod kith;
 pub mod manager;

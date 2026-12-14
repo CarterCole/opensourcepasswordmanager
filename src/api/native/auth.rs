@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::api::native::audit::{self, Actor, Target};
 use crate::api::native::router::NativeState;
+use crate::auth::grants;
 
 // ── GET /api/v1/auth/providers ─────────────────────────────────────────────
 
@@ -115,9 +116,16 @@ pub async fn login(
         }
     }
 
-    let roles = fetch_roles(&s.pool, user_id, org_id)
+    let mut roles = fetch_roles(&s.pool, user_id, org_id)
         .await
         .unwrap_or_default();
+    // Folder grants and the personal scope. A database error leaves the grants out.
+    roles.extend(
+        grants::grant_rules(&s.pool, org_id, user_id, &[])
+            .await
+            .unwrap_or_default(),
+    );
+    roles.push(grants::personal_rule(user_id));
     let token = s
         .sessions
         .issue(user_id, org_id, &user.email, roles, true, 86400 * 7);

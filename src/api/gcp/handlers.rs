@@ -70,7 +70,7 @@ pub async fn list_secrets(
     let Ok(who) = require_auth(&state, &headers).await else {
         return permission_denied();
     };
-    if !who.can(Capability::List, &secret_target("/", "")) {
+    if !who.allow(Capability::List, &secret_target("/", "")).await {
         return permission_denied();
     }
 
@@ -117,7 +117,10 @@ pub async fn create_secret(
         Some(s) => s,
         None => return gcp_error(400, "secretId query parameter required", "INVALID_ARGUMENT"),
     };
-    if !who.can(Capability::Update, &secret_target("/", &name)) {
+    if !who
+        .allow(Capability::Update, &secret_target("/", &name))
+        .await
+    {
         return permission_denied();
     }
 
@@ -172,7 +175,10 @@ pub async fn post_action(
 
     if action.ends_with(":addVersion") {
         let secret = action.trim_end_matches(":addVersion").to_string();
-        if !who.can(Capability::Update, &secret_target("/", &secret)) {
+        if !who
+            .allow(Capability::Update, &secret_target("/", &secret))
+            .await
+        {
             return permission_denied();
         }
         add_version(state, &who, project, secret, body).await
@@ -246,7 +252,10 @@ pub async fn get_action(
     };
 
     if let Some((secret, version_part)) = action.split_once("/versions/") {
-        if !who.can(Capability::Read, &secret_target("/", secret)) {
+        if !who
+            .allow(Capability::Read, &secret_target("/", secret))
+            .await
+        {
             return permission_denied();
         }
         let version_str = version_part.trim_end_matches(":access");
@@ -304,7 +313,10 @@ pub async fn get_action(
 
     // Metadata request
     let secret = &action;
-    if !who.can(Capability::Read, &secret_target("/", secret)) {
+    if !who
+        .allow(Capability::Read, &secret_target("/", secret))
+        .await
+    {
         return permission_denied();
     }
     match state
@@ -343,7 +355,10 @@ pub async fn delete_action(
     };
 
     let secret = &action;
-    if !who.can(Capability::Delete, &secret_target("/", secret)) {
+    if !who
+        .allow(Capability::Delete, &secret_target("/", secret))
+        .await
+    {
         return permission_denied();
     }
     match state
