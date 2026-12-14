@@ -121,6 +121,52 @@ export const CHAINS: { id: number; name: string }[] = [
   { id: 84532, name: 'Base Sepolia' },
 ]
 
+/** The chains a wallet can be on. */
+export interface WalletChain {
+  id: string
+  name: string
+  coin: string
+  unit: string
+  decimals: number
+  /** What an imported key may look like. */
+  keyHint: string
+  keyPlaceholder: string
+  /** Account `{i}` on the path common wallets for this chain use. */
+  path: string
+  /** Has extended public keys (BIP-32). */
+  xpub: boolean
+  /** What signed messages are, or null if the chain has no standard. */
+  messages: string | null
+}
+
+export const WALLET_CHAINS: WalletChain[] = [
+  { id: 'evm', name: 'EVM', coin: 'ETH', unit: 'wei', decimals: 18, keyHint: '64 hex digits', keyPlaceholder: '0x…',
+    path: "m/44'/60'/0'/0/{i}", xpub: true, messages: 'personal_sign' },
+  { id: 'bitcoin', name: 'Bitcoin', coin: 'BTC', unit: 'sat', decimals: 8, keyHint: 'WIF (compressed) or 64 hex digits',
+    keyPlaceholder: 'K… or L…', path: "m/84'/0'/0'/0/{i}", xpub: true, messages: 'Bitcoin signed messages (BIP-137)' },
+  { id: 'bitcoin-testnet', name: 'Bitcoin testnet', coin: 'tBTC', unit: 'sat', decimals: 8,
+    keyHint: 'WIF (compressed) or 64 hex digits', keyPlaceholder: 'c…', path: "m/84'/1'/0'/0/{i}", xpub: true,
+    messages: 'Bitcoin signed messages (BIP-137)' },
+  { id: 'solana', name: 'Solana', coin: 'SOL', unit: 'lamport', decimals: 9,
+    keyHint: 'Base58 keypair (as Phantom exports it), a solana-keygen JSON array, or 64 hex digits',
+    keyPlaceholder: 'Base58 keypair', path: "m/44'/501'/{i}'/0'", xpub: false, messages: 'off-chain text messages (signMessage)' },
+  { id: 'stellar', name: 'Stellar', coin: 'XLM', unit: 'stroop', decimals: 7, keyHint: 'Secret seed (S…) or 64 hex digits',
+    keyPlaceholder: 'S…', path: "m/44'/148'/{i}'", xpub: false, messages: 'SEP-53 signed messages' },
+  { id: 'xrpl', name: 'XRP Ledger', coin: 'XRP', unit: 'drop', decimals: 6,
+    keyHint: 'Family seed (s…, secp256k1) or 64 hex digits', keyPlaceholder: 's…', path: "m/44'/144'/0'/0/{i}",
+    xpub: true, messages: null },
+]
+
+export function walletChain(id: string): WalletChain {
+  return WALLET_CHAINS.find((c) => c.id === id) ?? { ...WALLET_CHAINS[0], id, name: id }
+}
+
+/** Base units on a wallet's chain as an amount of its coin. */
+export function formatCoin(units: string | null | undefined, chain: string): string {
+  const c = walletChain(chain)
+  return units === null || units === undefined ? '—' : `${formatUnits(units, c.decimals)} ${c.coin}`
+}
+
 export function chainName(id: number | null | undefined): string {
   if (id === null || id === undefined) return '—'
   return CHAINS.find((c) => c.id === id)?.name ?? `Chain ${id}`

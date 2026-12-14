@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, ChevronRight, GitBranchPlus, KeyRound, Loader2, Plus, Sprout, Wallet as WalletIcon, X } from 'lucide-react'
+import { Archive, ChevronRight, Eye, GitBranchPlus, KeyRound, Loader2, Plus, Sprout, Wallet as WalletIcon, X } from 'lucide-react'
 import {
   archiveSeed,
   createSeed,
@@ -11,6 +11,8 @@ import {
   exportSeed,
   listSeeds,
   listWallets,
+  seedXpub,
+  type AccountXpub,
   type ExportedSeed,
   type Wallet,
   type WalletSeed,
@@ -31,6 +33,8 @@ import {
   errorText,
   formatDate,
   loadProblem,
+  walletChain,
+  WALLET_CHAINS,
 } from './common'
 
 function useInvalidateWallets() {
@@ -99,15 +103,39 @@ function ModeToggle<T extends string>({
   )
 }
 
+function ChainSelect({
+  value,
+  onChange,
+  only,
+}: {
+  value: string
+  onChange: (v: string) => void
+  only?: (c: (typeof WALLET_CHAINS)[number]) => boolean
+}) {
+  return (
+    <label className="block">
+      <span className="block text-xs text-muted mb-1.5">Chain</span>
+      <select value={value} onChange={(e) => onChange(e.target.value)} className={INPUT}>
+        {WALLET_CHAINS.filter(only ?? (() => true)).map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.id === 'evm' ? 'EVM (Ethereum, Base, Polygon, …)' : `${c.name} (${c.coin})`}
+          </option>
+        ))}
+      </select>
+    </label>
+  )
+}
+
 function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreated: (w: Wallet) => void }) {
   const [name, setName] = useState('')
   const [mode, setMode] = useState<'generate' | 'import'>('generate')
+  const [chain, setChain] = useState('evm')
   const [key, setKey] = useState('')
   const { toast } = useToast()
   const invalidate = useInvalidateWallets()
   const mutation = useMutation({
     mutationFn: () =>
-      createWallet({ name: name.trim(), ...(mode === 'import' ? { private_key: key.trim() } : {}) }),
+      createWallet({ name: name.trim(), chain, ...(mode === 'import' ? { private_key: key.trim() } : {}) }),
     gcTime: 0, // the request held a key
     onSuccess: (w) => {
       setKey('')
@@ -139,14 +167,15 @@ function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreat
           className={INPUT}
         />
       </label>
+      <ChainSelect value={chain} onChange={setChain} />
       {mode === 'import' && (
         <label className="block">
-          <span className="block text-xs text-muted mb-1.5">Private key (64 hex digits)</span>
+          <span className="block text-xs text-muted mb-1.5">Private key: {walletChain(chain).keyHint}</span>
           <input
             type="password"
             value={key}
             onChange={(e) => setKey(e.target.value)}
-            placeholder="0x…"
+            placeholder={walletChain(chain).keyPlaceholder}
             autoComplete="new-password"
             spellCheck={false}
             className={`${INPUT} font-mono text-xs`}
@@ -177,6 +206,7 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
   const [showMnemonic, setShowMnemonic] = useState(false)
   const [passphrase, setPassphrase] = useState('')
   const [accounts, setAccounts] = useState(1)
+  const [chains, setChains] = useState<string[]>(['evm'])
   const { toast } = useToast()
   const invalidate = useInvalidateWallets()
   const mutation = useMutation({
@@ -184,6 +214,7 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
       createSeed({
         name: name.trim(),
         accounts,
+        chains,
         ...(mode === 'import' ? { mnemonic: mnemonic.trim().split(/\s+/).join(' ') } : { words }),
         ...(passphrase ? { passphrase } : {}),
       }),
@@ -197,7 +228,7 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
     },
     onError: (err: Error) => toast(errorText(err), 'error'),
   })
-  const ready = name.trim() && (mode === 'generate' || mnemonic.trim())
+  const ready = name.trim() && chains.length > 0 && (mode === 'generate' || mnemonic.trim())
   return (
     <FormShell
       title="New seed phrase"
@@ -223,10 +254,12 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
             maxLength={100}
             className={INPUT}
           />
-          <span className="block text-xs text-muted mt-1.5">Accounts are named "{name.trim() || 'name'} #0", "#1", …</span>
+          <span className="block text-xs text-muted mt-1.5">
+            Accounts are named "{name.trim() || 'name'} #0" (EVM) and "{name.trim() || 'name'} bitcoin #0", …
+          </span>
         </label>
         <label className="block">
-          <span className="block text-xs text-muted mb-1.5">Accounts to derive now</span>
+          <span className="block text-xs text-muted mb-1.5">Accounts per chain</span>
           <input
             type="number"
             min={1}
@@ -236,6 +269,24 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
             className={INPUT}
           />
         </label>
+      </div>
+      <div>
+        <span className="block text-xs text-muted mb-1.5">Derive accounts on</span>
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
+          {WALLET_CHAINS.map((c) => (
+            <label key={c.id} className="flex items-center gap-1.5 text-xs text-txt" title={c.path.replace('{i}', '0')}>
+              <input
+                type="checkbox"
+                checked={chains.includes(c.id)}
+                onChange={(e) => setChains((cs) => (e.target.checked ? [...cs, c.id] : cs.filter((x) => x !== c.id)))}
+              />
+              {c.name}
+            </label>
+          ))}
+        </div>
+        <span className="block text-xs text-muted mt-1.5">
+          Each on the path its usual wallets use, so an imported phrase shows the same addresses there.
+        </span>
       </div>
       {mode === 'generate' ? (
         <label className="block">
@@ -299,14 +350,17 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
 
 function DeriveForm({ seed, onClose }: { seed: WalletSeed; onClose: () => void }) {
   const [mode, setMode] = useState<'next' | 'index' | 'path'>('next')
+  const [chain, setChain] = useState('evm')
   const [index, setIndex] = useState('')
   const [path, setPath] = useState("m/44'/60'/0'/0/0")
+  const pathPrefix = walletChain(chain).path.replace('{i}', '…')
   const [name, setName] = useState('')
   const { toast } = useToast()
   const invalidate = useInvalidateWallets()
   const mutation = useMutation({
     mutationFn: () =>
       deriveAccount(seed.id, {
+        chain,
         ...(mode === 'index' ? { index: Number(index) } : {}),
         ...(mode === 'path' ? { path: path.trim() } : {}),
         ...(name.trim() ? { name: name.trim() } : {}),
@@ -337,15 +391,24 @@ function DeriveForm({ seed, onClose }: { seed: WalletSeed; onClose: () => void }
         ]}
       />
       <div className="grid grid-cols-2 gap-4">
+        <ChainSelect
+          value={chain}
+          onChange={(c) => {
+            setChain(c)
+            setPath(walletChain(c).path.replace('{i}', '0'))
+          }}
+        />
         {mode === 'index' && (
           <label className="block">
-            <span className="block text-xs text-muted mb-1.5">Index on m/44'/60'/0'/0/…</span>
+            <span className="block text-xs text-muted mb-1.5">Index on {pathPrefix}</span>
             <input value={index} onChange={(e) => setIndex(e.target.value)} inputMode="numeric" className={INPUT} />
           </label>
         )}
         {mode === 'path' && (
           <label className="block">
-            <span className="block text-xs text-muted mb-1.5">BIP-32 path</span>
+            <span className="block text-xs text-muted mb-1.5">
+              {walletChain(chain).xpub ? 'BIP-32 path' : 'SLIP-10 path (every step hardened)'}
+            </span>
             <input
               value={path}
               onChange={(e) => setPath(e.target.value)}
@@ -372,8 +435,66 @@ function DeriveForm({ seed, onClose }: { seed: WalletSeed; onClose: () => void }
   )
 }
 
+/** Extended public keys for watch-only wallets (BIP-32 chains only). */
+function XpubPanel({ seed, onClose }: { seed: WalletSeed; onClose: () => void }) {
+  const [chain, setChain] = useState('bitcoin')
+  const [account, setAccount] = useState('0')
+  const [result, setResult] = useState<AccountXpub | null>(null)
+  const { toast } = useToast()
+  const mutation = useMutation({
+    mutationFn: () => seedXpub(seed.id, chain, Number(account) || 0),
+    onSuccess: setResult,
+    onError: (err: Error) => toast(errorText(err), 'error'),
+  })
+  return (
+    <div className="border-t border-border p-4 space-y-3 bg-bg/40">
+      <div className="grid grid-cols-3 gap-4 items-end">
+        <ChainSelect value={chain} onChange={(c) => { setChain(c); setResult(null) }} only={(c) => c.xpub} />
+        <label className="block">
+          <span className="block text-xs text-muted mb-1.5">Account</span>
+          <input value={account} onChange={(e) => setAccount(e.target.value)} inputMode="numeric" className={INPUT} />
+        </label>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => mutation.mutate()}
+            disabled={!/^\d+$/.test(account) || mutation.isPending}
+            className={PRIMARY_BUTTON}
+          >
+            {mutation.isPending ? <Loader2 size={12} className="animate-spin" /> : <Eye size={12} />}
+            Show xpub
+          </button>
+          <button type="button" onClick={onClose} className={SECONDARY_BUTTON}>
+            Close
+          </button>
+        </div>
+      </div>
+      <p className="text-xs text-muted">
+        For a watch-only wallet: it shows every address of the account and cannot spend. Do not share it together
+        with an exported account key from the same account: the two give the account's private key. Solana and
+        Stellar keys are ed25519, which has no xpub.
+      </p>
+      {result && (
+        <div className="space-y-2 text-xs">
+          <p className="text-muted">
+            {result.path} · fingerprint <span className="font-mono text-txt">{result.fingerprint}</span>
+          </p>
+          <p className="font-mono break-all text-txt select-all">{result.extended_key}</p>
+          {result.extended_key !== result.xpub && <p className="font-mono break-all text-muted select-all">{result.xpub}</p>}
+          {result.descriptors?.map((d) => (
+            <p key={d} className="font-mono break-all text-muted select-all">
+              {d}
+            </p>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SeedCard({ seed, isOwner, backupPrompt }: { seed: WalletSeed; isOwner: boolean; backupPrompt: boolean }) {
   const [deriving, setDeriving] = useState(false)
+  const [showXpub, setShowXpub] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [exported, setExported] = useState<ExportedSeed | null>(null)
   const navigate = useNavigate()
@@ -441,6 +562,15 @@ function SeedCard({ seed, isOwner, backupPrompt }: { seed: WalletSeed; isOwner: 
               Derive
             </button>
             <button
+              onClick={() => setShowXpub((x) => !x)}
+              disabled={!isOwner}
+              title={isOwner ? 'Extended public key for a watch-only wallet' : 'Only an owner can export an xpub'}
+              className={SECONDARY_BUTTON}
+            >
+              <Eye size={12} />
+              xpub
+            </button>
+            <button
               onClick={() => setConfirming(true)}
               disabled={!isOwner || confirming || exported !== null}
               title={isOwner ? undefined : 'Only an owner can export a recovery phrase'}
@@ -469,11 +599,13 @@ function SeedCard({ seed, isOwner, backupPrompt }: { seed: WalletSeed; isOwner: 
           </div>
         </div>
         {deriving && <DeriveForm seed={seed} onClose={() => setDeriving(false)} />}
+        {showXpub && <XpubPanel seed={seed} onClose={() => setShowXpub(false)} />}
         {seed.accounts.length > 0 && (
           <table className="data-table border-t border-border">
             <thead>
               <tr>
                 <th>Account</th>
+                <th>Chain</th>
                 <th>Path</th>
                 <th>Address</th>
                 <th>Status</th>
@@ -484,6 +616,7 @@ function SeedCard({ seed, isOwner, backupPrompt }: { seed: WalletSeed; isOwner: 
               {seed.accounts.map((a) => (
                 <tr key={a.id} className="cursor-pointer" onClick={() => navigate(`/wallets/${a.id}`)}>
                   <td>{a.name}</td>
+                  <td className="text-xs">{walletChain(a.chain).name}</td>
                   <td className="font-mono text-xs text-muted">{a.derivation_path}</td>
                   <td>
                     <AddressText address={a.address} />
@@ -512,6 +645,7 @@ function WalletTable({ wallets, seeds }: { wallets: Wallet[]; seeds: WalletSeed[
         <thead>
           <tr>
             <th>Name</th>
+            <th>Chain</th>
             <th>Address</th>
             <th>Source</th>
             <th>Created</th>
@@ -525,6 +659,7 @@ function WalletTable({ wallets, seeds }: { wallets: Wallet[]; seeds: WalletSeed[
             return (
               <tr key={w.id} className="cursor-pointer" onClick={() => navigate(`/wallets/${w.id}`)}>
                 <td>{w.name}</td>
+                <td className="text-xs">{walletChain(w.chain).name}</td>
                 <td>
                   <AddressText address={w.address} />
                 </td>

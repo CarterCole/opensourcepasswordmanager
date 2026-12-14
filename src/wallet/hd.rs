@@ -12,7 +12,7 @@
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
-use bip32::{DerivationPath, XPrv};
+use bip32::{DerivationPath, Prefix, XPrv};
 use bip39::{Language, Mnemonic};
 use zeroize::Zeroizing;
 
@@ -132,6 +132,57 @@ impl Seed {
     }
 }
 
+/// An account's extended public key: what a watch-only wallet needs to see every
+/// address of the account, and nothing that can spend.
+pub struct AccountXpub {
+    /// The account path, e.g. `m/84'/0'/0'`.
+    pub path: String,
+    /// The SLIP-132 form wallets for the chain expect: `zpub` for BIP-84 Bitcoin,
+    /// `vpub` for testnet, `xpub` otherwise.
+    pub extended_key: String,
+    /// The same key with the generic `xpub` / `tpub` version.
+    pub xpub: String,
+    /// The master key's fingerprint, for descriptors and hardware wallets.
+    pub fingerprint: [u8; 4],
+}
+
+/// SLIP-132 `vpub`: BIP-84 on testnet.
+const VPUB: Prefix = Prefix::from_parts_unchecked("vpub", 0x045f_1cf6);
+
+/// The account path and SLIP-132 version of `chain`'s account `account`. `None`
+/// for ed25519 chains: SLIP-10 ed25519 has no public derivation, so no xpub.
+pub fn account_path(chain: Chain, account: u32) -> Option<(String, Prefix, Prefix)> {
+    Some(match chain {
+        Chain::Evm => (format!("m/44'/60'/{account}'"), Prefix::XPUB, Prefix::XPUB),
+        Chain::Bitcoin => (format!("m/84'/0'/{account}'"), Prefix::ZPUB, Prefix::XPUB),
+        Chain::BitcoinTestnet => (format!("m/84'/1'/{account}'"), VPUB, Prefix::TPUB),
+        Chain::Xrpl => (format!("m/44'/144'/{account}'"), Prefix::XPUB, Prefix::XPUB),
+        Chain::Solana | Chain::Stellar => return None,
+    })
+}
+
+impl Seed {
+    /// The extended public key of `chain`'s account `account` (BIP-32 chains only).
+    pub fn account_xpub(&self, chain: Chain, account: u32) -> Result<AccountXpub> {
+        let Some((path, slip132, generic)) = account_path(chain, account) else {
+            bail!("{chain} keys are ed25519 (SLIP-10), which has no extended public keys");
+        };
+        if account > MAX_INDEX {
+            bail!("account must be below 2^31");
+        }
+        let seed = self.seed();
+        let master = XPrv::new(&seed[..]).map_err(|_| anyhow!("key derivation failed"))?;
+        let fingerprint = master.public_key().fingerprint();
+        let xpub = xprv_from_seed(&*seed, &parse_path(&path)?)?.public_key();
+        Ok(AccountXpub {
+            extended_key: xpub.to_string(slip132),
+            xpub: xpub.to_string(generic),
+            path,
+            fingerprint,
+        })
+    }
+}
+
 /// Parse a path for `chain`: SLIP-10 ed25519 derivation has only hardened steps.
 pub fn parse_path_for(chain: Chain, s: &str) -> Result<DerivationPath> {
     let path = parse_path(s)?;
@@ -210,7 +261,6 @@ fn derive_from_seed(seed: &[u8], path: &DerivationPath) -> Result<EvmKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bip32::Prefix;
 
     fn hex(s: &str) -> Vec<u8> {
         super::super::evm::hex_decode(s).unwrap()
@@ -370,6 +420,30 @@ mod tests {
             keys[1].address(Chain::Stellar).unwrap(),
             "GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX"
         );
+    }
+
+    /// The BIP-84 test vector: the account zpub of "abandon … about".
+    #[test]
+    fn account_xpubs() {
+        let s = Seed::import(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        )
+        .unwrap();
+        let x = s.account_xpub(Chain::Bitcoin, 0).unwrap();
+        assert_eq!(x.path, "m/84'/0'/0'");
+        assert_eq!(
+            x.extended_key,
+            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
+        );
+        assert!(x.xpub.starts_with("xpub"));
+        assert_eq!(super::super::evm::hex_encode(&x.fingerprint), "73c5da0a");
+        assert!(s
+            .account_xpub(Chain::BitcoinTestnet, 0)
+            .unwrap()
+            .extended_key
+            .starts_with("vpub"));
+        assert!(s.account_xpub(Chain::Solana, 0).is_err());
     }
 
     #[test]

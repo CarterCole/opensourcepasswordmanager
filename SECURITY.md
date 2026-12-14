@@ -79,9 +79,19 @@ These are documented so operators can make informed decisions:
   delegated wallets to what you would accept losing to a compromised server.
 - **A seed phrase is every account it derives, now and later.** secretd holds seed
   mnemonics sealed under the KEK, like keys; an owner can export one (recorded as
-  `wallet_seed.export`), and with it every account on every path. Exporting one derived
-  account's key (`wallet.export`) does not reveal the others, because secretd never
-  hands out extended public keys (an xpub plus one non-hardened child key would).
+  `wallet_seed.export`), and with it every account on every path and chain. An owner
+  can also export a BIP-32 account's extended public key (`wallet_seed.xpub`) for a
+  watch-only wallet. Exporting one derived account's key (`wallet.export`) does not
+  reveal the others on its own, but **an xpub plus any one non-hardened child key
+  from the same account gives the account's private key**: never hand both to the
+  same party. Agents never receive either.
+- **Other chains sign only plain transfers.** Bitcoin (P2WPKH inputs of the wallet's
+  own key), SOL, XLM and XRP payments are built by secretd from the delegate's fields,
+  so a grant's recipients and caps cover everything signed: no SPL tokens, Stellar
+  assets, XRPL issued currencies or other programs. Bitcoin fees are input amounts
+  less outputs, and BIP-143 signatures commit to each input's amount, so a misstated
+  amount gives an invalid transaction rather than a larger fee. A Solana "message" must
+  be text that cannot parse as a transaction; XRP Ledger message signing is not offered.
 - **Wallet grants decode ERC-20 calls only.** Transfers and approvals on tokens listed
   in a grant's `tokens` are capped per token, and recognized ERC-20 calls on other
   contracts are refused. Other contract calls (`allow_contract_calls`, off by default)

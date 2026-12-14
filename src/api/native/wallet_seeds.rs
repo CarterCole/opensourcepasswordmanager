@@ -58,6 +58,7 @@ pub(super) fn seed_router(state: &WalletState) -> Router<WalletState> {
         )
         .route("/api/v1/wallet-seeds/:id/accounts", post(derive_account))
         .route("/api/v1/wallet-seeds/:id/export", post(export_seed))
+        .route("/api/v1/wallet-seeds/:id/xpub", post(account_xpub))
         .layer(middleware::from_fn(require_admin))
         .layer(middleware::from_fn_with_state(
             state.native.clone(),
@@ -656,6 +657,99 @@ async fn derive_account(
     )
     .await;
     (StatusCode::CREATED, Json(wallet_json(&w))).into_response()
+}
+
+// ── Extended public keys ─────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XpubRequest {
+    /// `evm`, `bitcoin`, `bitcoin-testnet` or `xrpl`: the BIP-32 chains.
+    pub chain: String,
+    /// The account (the hardened third step of the path). Default 0.
+    #[serde(default)]
+    pub account: Option<u32>,
+}
+
+/// An account's extended public key, for a watch-only wallet (Sparrow, Electrum,
+/// Bitcoin Core, BTCPay). It reveals every address of the account but cannot
+/// spend. Solana and Stellar keys are ed25519 (SLIP-10), which has none.
+///
+/// Owner only, like exporting a key: an xpub together with any one exported
+/// account key below it (`…/0/i`, a non-hardened child) gives the account's
+/// private key, and with it every account key under it.
+async fn account_xpub(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<XpubRequest>,
+) -> Response {
+    if !super::users::is_owner(&claims) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "only an owner can export an extended public key",
+        );
+    }
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let chain = match Chain::parse(&body.chain) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let account = body.account.unwrap_or(0);
+    if hd::account_path(chain, account).is_none() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("{chain} keys are ed25519 (SLIP-10), which has no extended public keys"),
+        );
+    }
+    let row = match find_seed(&s.native.pool, org, id, false).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let seed = match open_row(&s, org, &row) {
+        Ok(seed) => seed,
+        Err(r) => return r,
+    };
+    let made = blocking(move || seed.account_xpub(chain, account)).await;
+    let x = match made {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(r) => return r,
+    };
+    let fingerprint = wallet::evm::hex_encode(&x.fingerprint);
+    let mut out = json!({
+        "chain": chain.as_str(),
+        "path": x.path,
+        "extended_key": x.extended_key,
+        "xpub": x.xpub,
+        "fingerprint": fingerprint,
+    });
+    if matches!(chain, Chain::Bitcoin | Chain::BitcoinTestnet) {
+        // Output descriptors (receive, change) for Bitcoin Core, Sparrow, BDK.
+        let origin = x.path.trim_start_matches("m/").replace('\'', "h");
+        out["descriptors"] = json!([
+            format!("wpkh([{fingerprint}/{origin}]{}/0/*)", x.xpub),
+            format!("wpkh([{fingerprint}/{origin}]{}/1/*)", x.xpub),
+        ]);
+    }
+    let name: String = row.get("name");
+    audit::record(
+        &s.native.pool,
+        Some(org),
+        Actor::of(&claims),
+        "wallet_seed.xpub",
+        Target {
+            kind: "wallet_seed",
+            id: Some(id),
+            name: Some(&name),
+        },
+        json!({ "chain": chain.as_str(), "path": out["path"] }),
+    )
+    .await;
+    Json(out).into_response()
 }
 
 // ── Export ───────────────────────────────────────────────────────────────────

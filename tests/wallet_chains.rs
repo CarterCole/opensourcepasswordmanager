@@ -635,6 +635,32 @@ async fn wallets_on_other_chains() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Extended public keys for watch-only wallets (BIP-84's published zpub).
+    let xp = format!("/api/v1/wallet-seeds/{sid}/xpub");
+    let (st, _) = call(&app, "POST", &xp, Some(admin), json!({"chain": "bitcoin"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "owner only");
+    let (st, x) = call(&app, "POST", &xp, Some(owner), json!({"chain": "bitcoin"})).await;
+    assert_eq!(st, StatusCode::OK, "{x}");
+    assert_eq!(x["path"], "m/84'/0'/0'");
+    assert_eq!(x["extended_key"], "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs");
+    assert_eq!(x["fingerprint"], "73c5da0a");
+    assert!(x["descriptors"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("wpkh([73c5da0a/84h/0h/0h]xpub"));
+    let (st, x) = call(
+        &app,
+        "POST",
+        &xp,
+        Some(owner),
+        json!({"chain": "xrpl", "account": 1}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{x}");
+    assert_eq!(x["path"], "m/44'/144'/1'");
+    let (st, _) = call(&app, "POST", &xp, Some(owner), json!({"chain": "solana"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
     // An EVM account with no chain given keeps its plain name.
     let (st, a) = call(&app, "POST", &derive, Some(admin), json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{a}");

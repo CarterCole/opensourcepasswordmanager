@@ -30,9 +30,10 @@ you control.
   **Sign in with [Kith](https://github.com/CarterCole/kith)** (OpenID Connect);
   role-based access for admin actions and **[per-path token policies](#access-policies)**
   on every secrets API. The web UI uses an httpOnly, `SameSite=Strict` session cookie.
-- **[Crypto wallets for agents](#crypto-wallets-delegated-to-kith-agents)** — EVM
-  wallets whose keys stay sealed in secretd, which signs for a Kith agent identity
-  within the limits of a revocable grant. The agent never gets the key.
+- **[Crypto wallets for agents](#crypto-wallets-delegated-to-kith-agents)** — EVM,
+  Bitcoin, Solana, Stellar and XRP Ledger wallets whose keys stay sealed in secretd,
+  which signs for a Kith agent identity within the limits of a revocable grant. The
+  agent never gets the key. One seed phrase derives accounts on every chain.
 - **Web UI** — a small React dashboard for browsing and editing secrets, managing API
   keys, and managing wallets, seed phrases and agent grants.
 
@@ -181,7 +182,9 @@ and endpoints must be `https` (plain `http` only on loopback, for local testing)
 
 ## Crypto wallets delegated to Kith agents
 
-secretd can hold EVM wallets (Ethereum, Base, any EVM chain) and sign with them for an
+secretd can hold wallets on EVM chains (Ethereum, Base, any EVM chain), Bitcoin,
+Solana, Stellar and the XRP Ledger ([other chains](#other-chains-bitcoin-solana-stellar-xrp-ledger)),
+and sign with them for an
 AI agent or other non-human identity from your [Kith](https://github.com/CarterCole/kith)
 hub. The agent proves who it is with a Kith access token and asks secretd to sign; it
 **never receives the private key**. What it may sign is set by a grant you can revoke
@@ -252,9 +255,10 @@ curl -X POST $SECRETD/api/v1/wallet-seeds -H "Authorization: Bearer $ADMIN" \
 
 | Call | What |
 |------|------|
-| `POST /api/v1/wallet-seeds` | generate or import (`name`, `mnemonic`, `words`, `passphrase`, `accounts` 1–20) |
+| `POST /api/v1/wallet-seeds` | generate or import (`name`, `mnemonic`, `words`, `passphrase`, `accounts` 1–20 per chain, `chains`, default `["evm"]`) |
 | `GET /api/v1/wallet-seeds`, `GET /api/v1/wallet-seeds/{id}` | list, read, with their accounts (never the words) |
-| `POST /api/v1/wallet-seeds/{id}/accounts` | derive another account: the next index, `{"index": n}`, or any BIP-32 `{"path": "m/44'/60'/1'/0/0"}`, optional `name` |
+| `POST /api/v1/wallet-seeds/{id}/accounts` | derive another account: optional `chain` (default `evm`), then the next index, `{"index": n}`, or any path `{"path": "m/44'/60'/1'/0/0"}`, optional `name` |
+| `POST /api/v1/wallet-seeds/{id}/xpub` | **owner only**: an account's extended public key for a watch-only wallet, `{"chain": "bitcoin", "account": 0}` (BIP-32 chains: `evm`, `bitcoin`, `bitcoin-testnet`, `xrpl`) |
 | `DELETE /api/v1/wallet-seeds/{id}` | archive the seed and every account from it, revoking their grants; the words are kept |
 | `POST /api/v1/wallet-seeds/{id}/export` | **owner only**: the mnemonic (and passphrase), with `{"confirm_address": "<first_address>"}` |
 
@@ -355,6 +359,64 @@ not broadcast: the agent sends `raw_transaction` with `eth_sendRawTransaction`, 
 picks the nonce and fees itself (within the grant). A wallet that is not granted to the
 caller answers 404, whether or not it exists; a request outside the grant answers 403
 with the reason.
+
+### Other chains: Bitcoin, Solana, Stellar, XRP Ledger
+
+Create or import a wallet with `"chain"`, or derive seed accounts on it. Keys import
+and export in the form each chain's wallets use, and seed accounts are on the paths
+those wallets use, so the same words show the same addresses in Sparrow, Phantom,
+Freighter or Xaman. Signing is checked byte for byte against bitcoinjs-lib,
+@solana/web3.js, @stellar/stellar-sdk and xrpl.js (`tests/chain_vectors.rs`).
+
+| `chain` | Address | Key import / export | Seed path | Signs | Messages |
+|---------|---------|---------------------|-----------|-------|----------|
+| `bitcoin`, `bitcoin-testnet` | P2WPKH `bc1q…` / `tb1q…` | WIF (compressed) or hex | BIP-84 `m/84'/0'/0'/0/{i}` (`1'` on testnet) | BTC from the wallet's own UTXOs | BIP-137 |
+| `solana` | Base58 | Base58 64-byte keypair (Phantom), `solana-keygen` JSON, or hex seed | `m/44'/501'/{i}'/0'` (SLIP-10) | SOL transfers, optional priority fee | text (`signMessage`) |
+| `stellar` | `G…` | `S…` secret seed, or hex | SEP-5 `m/44'/148'/{i}'` (SLIP-10) | XLM payments and `create_account` | SEP-53 |
+| `xrpl` | classic `r…` | `s…` family seed (secp256k1) or hex | `m/44'/144'/0'/0/{i}` | XRP payments | — |
+
+```bash
+curl -X POST $SECRETD/api/v1/wallets -H "Authorization: Bearer $ADMIN" \
+  -d '{"name": "btc-ops", "chain": "bitcoin"}'          # or "private_key": "L…" to import
+curl -X POST $SECRETD/api/v1/wallet-seeds -H "Authorization: Bearer $ADMIN" \
+  -d '{"name": "ops", "accounts": 2, "chains": ["evm", "bitcoin", "solana", "stellar", "xrpl"]}'
+```
+
+A grant on one of these wallets takes these limits, with amounts in the chain's
+smallest unit (sat, lamport, stroop, drop):
+
+```text
+{ "to": ["bc1q…", "3J98t1…"],          // or "*"
+  "max_per_tx": "250000",              // what it sends to others plus the fee
+  "max_per_day": "1000000",            // optional, over any 24 hours
+  "networks": ["public"],              // Stellar only, and required there: public / testnet
+  "allow_message_signing": false }     // not available on the XRP Ledger
+```
+
+Only plain transfers of the chain's coin are signed: no tokens, assets or programs.
+What an agent sends to `POST /api/v1/agent/wallets/{id}/transactions`:
+
+```text
+bitcoin   { "inputs": [{"txid": "…", "vout": 0, "amount": 120000}],
+            "outputs": [{"address": "bc1q…", "amount": 100000}, {"address": "<own>", "amount": 19000}],
+            "locktime": 0, "replaceable": true }
+          → { "raw_transaction": "02000000…", "txid": "…", "fee": "1000", "cost": "101000", … }
+solana    { "to": "…", "lamports": 1000000, "recent_blockhash": "…",
+            "compute_unit_price": 2500, "compute_unit_limit": 1000 }     (priority fee optional)
+          → { "transaction": "<base64>", "signature": "…", "fee": "5003", … }
+stellar   { "network": "public", "to": "G…", "amount": "123456789", "sequence": "<account seq + 1>",
+            "fee": 100, "create_account": false, "memo": {"text": "…"} | {"id": "…"}, "valid_until": 1900000000 }
+          → { "envelope_xdr": "…", "hash": "…", … }
+xrpl      { "to": "r…", "amount": "25000000", "fee": "12", "sequence": 77,
+            "last_ledger_sequence": 95000000, "destination_tag": 31337 }
+          → { "tx_blob": "1200…", "hash": "…", … }
+```
+
+Bitcoin inputs must be the wallet's own P2WPKH outputs; outputs back to the wallet are
+change and do not count against the grant, and the fee is inputs less outputs (each
+signature commits to its input's amount, so a wrong amount only makes the transaction
+invalid). secretd does not broadcast, look up UTXOs, sequences or blockhashes: the
+agent does, and submits what comes back.
 
 ### Example: use it as Vault
 

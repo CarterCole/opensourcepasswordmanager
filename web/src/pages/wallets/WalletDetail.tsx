@@ -11,6 +11,7 @@ import {
   listSeeds,
   listWalletSignatures,
   revokeGrant,
+  isEvmLimits,
   type ExportedKey,
   type Grant,
   type Recipients,
@@ -31,8 +32,10 @@ import {
   chainName,
   errorText,
   formatDate,
+  formatCoin,
   formatEth,
   loadProblem,
+  walletChain,
   shortAddress,
 } from './common'
 
@@ -49,8 +52,28 @@ function recipientsText(r: Recipients | null | undefined): string {
   return `${r.length} addresses`
 }
 
-function GrantLimits({ g }: { g: Grant }) {
+function GrantLimits({ g, chain }: { g: Grant; chain: string }) {
   const l = g.limits
+  if (!isEvmLimits(l)) {
+    return (
+      <div className="space-y-1 text-xs">
+        {l.networks && l.networks.length > 0 && (
+          <p>
+            <span className="text-muted">Networks:</span> {l.networks.join(', ')}
+          </p>
+        )}
+        <p>
+          <span className="text-muted">{walletChain(chain).coin}:</span> {formatCoin(l.max_per_tx, chain)} per tx
+          {l.max_per_day ? `, ${formatCoin(l.max_per_day, chain)} per day` : ''} to {recipientsText(l.to)}
+        </p>
+        {l.allow_message_signing && (
+          <div className="flex gap-1.5 pt-0.5">
+            <Badge variant="warn">message signing</Badge>
+          </div>
+        )}
+      </div>
+    )
+  }
   return (
     <div className="space-y-1 text-xs">
       <p>
@@ -125,7 +148,7 @@ function Grants({ wallet }: { wallet: Wallet }) {
           </button>
         </div>
       </div>
-      {showCreate && <GrantForm walletId={wallet.id} onClose={() => setShowCreate(false)} />}
+      {showCreate && <GrantForm walletId={wallet.id} chain={wallet.chain} onClose={() => setShowCreate(false)} />}
       {grants.isLoading ? (
         <Loading label="Loading grants…" />
       ) : grants.error ? (
@@ -167,7 +190,7 @@ function Grants({ wallet }: { wallet: Wallet }) {
                       {g.note && <p className="text-xs text-muted mt-1 italic">{g.note}</p>}
                     </td>
                     <td className="align-top">
-                      <GrantLimits g={g} />
+                      <GrantLimits g={g} chain={wallet.chain} />
                     </td>
                     <td className="align-top text-xs text-muted">{formatDate(g.expires_at, 'Never')}</td>
                     <td className="align-top">
@@ -201,7 +224,7 @@ function Grants({ wallet }: { wallet: Wallet }) {
   )
 }
 
-function Signatures({ walletId }: { walletId: string }) {
+function Signatures({ walletId, chain }: { walletId: string; chain: string }) {
   const sigs = useQuery({
     queryKey: ['wallet-signatures', walletId],
     queryFn: () => listWalletSignatures(walletId),
@@ -245,9 +268,9 @@ function Signatures({ walletId }: { walletId: string }) {
                   <td>
                     <Badge variant="muted">{s.kind}</Badge>
                   </td>
-                  <td className="text-xs">{chainName(s.chain_id)}</td>
+                  <td className="text-xs">{chain === 'evm' ? chainName(s.chain_id) : walletChain(chain).name}</td>
                   <td>{s.to ? <AddressText address={s.to} /> : <span className="text-muted">—</span>}</td>
-                  <td className="text-xs whitespace-nowrap">{s.cost_wei ? formatEth(s.cost_wei) : '—'}</td>
+                  <td className="text-xs whitespace-nowrap">{s.cost_wei ? (chain === 'evm' ? formatEth(s.cost_wei) : formatCoin(s.cost_wei, chain)) : '—'}</td>
                   <td className="text-xs">
                     {s.token ? (
                       <span title={s.token.contract}>
@@ -401,7 +424,7 @@ export default function WalletDetail() {
               </div>
               <div>
                 <p className="text-xs text-muted mb-1">Chain</p>
-                <p className="text-sm text-txt">{w.chain === 'evm' ? 'EVM (any EVM chain)' : w.chain}</p>
+                <p className="text-sm text-txt">{w.chain === 'evm' ? 'EVM (any EVM chain)' : walletChain(w.chain).name}</p>
               </div>
               <div>
                 <p className="text-xs text-muted mb-1">Source</p>
@@ -426,7 +449,7 @@ export default function WalletDetail() {
               </div>
             </div>
             <Grants wallet={w} />
-            <Signatures walletId={w.id} />
+            <Signatures walletId={w.id} chain={w.chain} />
             <DangerZone wallet={w} isOwner={isOwner} />
           </>
         ) : null}
