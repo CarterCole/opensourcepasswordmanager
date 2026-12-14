@@ -27,6 +27,7 @@ impl NativeTx {
     pub fn parse(chain: Chain, own: &str, body: Value) -> Result<Self> {
         Ok(match chain {
             Chain::Evm => bail!("an EVM transaction is not a native transaction"),
+            Chain::Lightning => bail!("a Lightning payment is an invoice, not a transaction"),
             Chain::Bitcoin | Chain::BitcoinTestnet => {
                 let net = if chain == Chain::Bitcoin {
                     btc::Network::Main
@@ -159,5 +160,6 @@ pub fn sign_message(chain: Chain, key: &WalletKey, message: &[u8]) -> Result<Str
         Chain::Stellar => xlm::sign_message(key, message),
         Chain::Xrpl => bail!("the XRP Ledger has no message-signing standard"),
         Chain::Evm => bail!("an EVM message is signed with EIP-191"),
+        Chain::Lightning => bail!("a Lightning wallet does not sign messages"),
     }
 }

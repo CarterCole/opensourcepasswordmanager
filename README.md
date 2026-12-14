@@ -187,7 +187,8 @@ and endpoints must be `https` (plain `http` only on loopback, for local testing)
 
 secretd can hold wallets on EVM chains (Ethereum, Base, any EVM chain), Bitcoin,
 Solana, Stellar and the XRP Ledger ([other chains](#other-chains-bitcoin-solana-stellar-xrp-ledger)),
-and sign with them for an
+and Lightning through Nostr Wallet Connect ([Lightning](#lightning-through-nostr-wallet-connect)),
+and sign or pay with them for an
 AI agent or other non-human identity from your [Kith](https://github.com/CarterCole/kith)
 hub. The agent proves who it is with a Kith access token and asks secretd to sign; it
 **never receives the private key**. What it may sign is set by a grant you can revoke
@@ -420,6 +421,45 @@ change and do not count against the grant, and the fee is inputs less outputs (e
 signature commits to its input's amount, so a wrong amount only makes the transaction
 invalid). secretd does not broadcast, look up UTXOs, sequences or blockhashes: the
 agent does, and submits what comes back.
+
+### Lightning through Nostr Wallet Connect
+
+A `lightning` wallet is a [Nostr Wallet Connect](https://github.com/nostr-protocol/nips/blob/master/47.md)
+(NIP-47) connection to a Lightning wallet you already run: Alby Hub, LNbits, Coinos,
+Primal, or anything else that offers NWC. secretd seals the connection URI (its
+`secret` is what authorizes payments), and an agent asks secretd to **pay an invoice**:
+secretd decodes it, checks it against the grant, and sends the encrypted request
+through the connection's relay (NIP-44 v2, or NIP-04 for wallets that only speak that).
+The agent never sees the URI.
+
+```bash
+curl -X POST $SECRETD/api/v1/wallets -H "Authorization: Bearer $ADMIN" \
+  -d '{"name": "agent-sats", "chain": "lightning",
+       "nwc_uri": "nostr+walletconnect://<wallet pubkey>?relay=wss://…&secret=…"}'
+# → {"chain": "lightning", "address": "<the connection's client pubkey>", …}
+curl $SECRETD/api/v1/wallets/$ID/balance -H "Authorization: Bearer $ADMIN"   # asked live
+```
+
+Grants use the same limits as other chains, in **millisatoshis**; `to` lists payee
+node public keys (or `"*"`), and `networks` the Bitcoin networks invoices may be for
+(`bitcoin`, `testnet`, `signet`, `regtest`; `["bitcoin"]` when left out). An agent:
+
+```text
+POST /api/v1/agent/wallets/{id}/transactions  { "invoice": "lnbc…", "amount_msat": 21000 }
+     (amount_msat only for an invoice that names no amount)
+  → 200 { "status": "paid", "preimage": "…", "payment_hash": "…", "fees_paid_msat": "1000", "cost": "22000", … }
+  → 502 { "status": "failed", "code": "INSUFFICIENT_BALANCE", … }      nothing paid, nothing counted
+  → 504 { "status": "unknown", … }                                     no answer: counted as paid
+POST /api/v1/agent/wallets/{id}/invoices      { "amount_msat": 21000, "description": "…" }
+  → { "invoice": "lnbc…", "payment_hash": "…" }                          to be paid
+```
+
+A payment is recorded before the wallet is asked, so concurrent payments cannot pass
+the daily cap together. Routing fees are added to the record once paid, so they count
+toward `max_per_day` but are not capped per payment (NWC cannot cap them): **also set a
+budget on the connection in your Lightning wallet**. `SECRETD_NWC_TIMEOUT_SECS` (default
+60) is how long secretd waits for the wallet's answer. An owner's export of a Lightning
+wallet returns its connection URI.
 
 ### Example: use it as Vault
 

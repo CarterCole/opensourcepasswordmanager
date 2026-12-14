@@ -137,6 +137,8 @@ export interface WalletChain {
   xpub: boolean
   /** What signed messages are, or null if the chain has no standard. */
   messages: string | null
+  /** A Nostr Wallet Connect connection, not a key: no seed accounts, pays invoices. */
+  nwc?: boolean
 }
 
 export const WALLET_CHAINS: WalletChain[] = [
@@ -155,6 +157,9 @@ export const WALLET_CHAINS: WalletChain[] = [
   { id: 'xrpl', name: 'XRP Ledger', coin: 'XRP', unit: 'drop', decimals: 6,
     keyHint: 'Family seed (s…, secp256k1) or 64 hex digits', keyPlaceholder: 's…', path: "m/44'/144'/0'/0/{i}",
     xpub: true, messages: null },
+  { id: 'lightning', name: 'Lightning (NWC)', coin: 'sat', unit: 'msat', decimals: 3,
+    keyHint: 'the Nostr Wallet Connect URI your Lightning wallet (Alby Hub, LNbits, Coinos…) gave for this connection',
+    keyPlaceholder: 'nostr+walletconnect://…', path: '', xpub: false, messages: null, nwc: true },
 ]
 
 export function walletChain(id: string): WalletChain {

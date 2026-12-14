@@ -7,6 +7,7 @@ import {
   currentUser,
   exportWalletKey,
   getWallet,
+  lightningBalance,
   listGrants,
   listSeeds,
   listWalletSignatures,
@@ -266,7 +267,9 @@ function Signatures({ walletId, chain }: { walletId: string; chain: string }) {
                 <tr key={s.id}>
                   <td className="text-xs text-muted whitespace-nowrap">{formatDate(s.created_at)}</td>
                   <td>
-                    <Badge variant="muted">{s.kind}</Badge>
+                    <Badge variant={s.status === 'unknown' ? 'warn' : 'muted'}>
+                      {s.status && s.status !== 'paid' ? `${s.kind} (${s.status})` : s.kind}
+                    </Badge>
                   </td>
                   <td className="text-xs">{chain === 'evm' ? chainName(s.chain_id) : walletChain(chain).name}</td>
                   <td>{s.to ? <AddressText address={s.to} /> : <span className="text-muted">—</span>}</td>
@@ -301,6 +304,7 @@ function Signatures({ walletId, chain }: { walletId: string; chain: string }) {
 function DangerZone({ wallet, isOwner }: { wallet: Wallet; isOwner: boolean }) {
   const [confirming, setConfirming] = useState(false)
   const [exported, setExported] = useState<ExportedKey | null>(null)
+  const nwc = !!walletChain(wallet.chain).nwc
   const { toast } = useToast()
   const qc = useQueryClient()
   const archive = useMutation({
@@ -324,8 +328,8 @@ function DangerZone({ wallet, isOwner }: { wallet: Wallet; isOwner: boolean }) {
       </div>
       {exported && (
         <ExportedSecretPanel
-          title={`Private key for "${wallet.name}"`}
-          fields={[{ label: 'Private key', value: exported.private_key }]}
+          title={`${nwc ? 'Connection URI' : 'Private key'} for "${wallet.name}"`}
+          fields={[{ label: nwc ? 'Connection URI' : 'Private key', value: exported.private_key }]}
           onDismiss={() => setExported(null)}
         />
       )}
@@ -387,6 +391,47 @@ function DangerZone({ wallet, isOwner }: { wallet: Wallet; isOwner: boolean }) {
   )
 }
 
+/** A Lightning wallet's balance, asked live from its wallet service. */
+function LightningBalancePanel({ walletId }: { walletId: string }) {
+  const bal = useQuery({
+    queryKey: ['wallet-balance', walletId],
+    queryFn: () => lightningBalance(walletId),
+    retry: false,
+    staleTime: 30_000,
+  })
+  return (
+    <div className="bg-surface border border-border rounded-xl p-5 mb-8 flex items-center gap-8">
+      <div>
+        <p className="text-xs text-muted mb-1">Balance</p>
+        <p className="text-sm text-txt">
+          {bal.isLoading
+            ? 'Asking the wallet…'
+            : bal.error
+              ? errorText(bal.error as Error)
+              : bal.data?.balance_msat === null || bal.data?.balance_msat === undefined
+                ? '—'
+                : formatCoin(String(bal.data.balance_msat), 'lightning')}
+        </p>
+      </div>
+      {bal.data?.info?.alias && (
+        <div>
+          <p className="text-xs text-muted mb-1">Wallet</p>
+          <p className="text-sm text-txt">
+            {bal.data.info.alias}
+            {bal.data.info.network ? ` (${bal.data.info.network})` : ''}
+          </p>
+        </div>
+      )}
+      {bal.data && (
+        <div>
+          <p className="text-xs text-muted mb-1">Relay</p>
+          <p className="text-xs font-mono text-txt">{bal.data.relays.join(', ')}</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function WalletDetail() {
   const { id = '' } = useParams()
   const me = useQuery({ queryKey: ['me'], queryFn: currentUser, retry: false, staleTime: 0 })
@@ -429,7 +474,9 @@ export default function WalletDetail() {
               <div>
                 <p className="text-xs text-muted mb-1">Source</p>
                 <p className="text-sm text-txt">
-                  {w.seed_id ? (
+                  {walletChain(w.chain).nwc ? (
+                    'Nostr Wallet Connect connection'
+                  ) : w.seed_id ? (
                     <>
                       {seed ? seed.name : 'Seed phrase'}{' '}
                       <span className="font-mono text-xs text-muted">{w.derivation_path}</span>
@@ -448,6 +495,7 @@ export default function WalletDetail() {
                 <p className="text-sm text-txt">{formatDate(w.archived_at, 'No')}</p>
               </div>
             </div>
+            {walletChain(w.chain).nwc && !w.archived_at && <LightningBalancePanel walletId={w.id} />}
             <Grants wallet={w} />
             <Signatures walletId={w.id} chain={w.chain} />
             <DangerZone wallet={w} isOwner={isOwner} />

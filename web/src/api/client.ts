@@ -409,6 +409,20 @@ export interface CreateWallet {
   chain?: WalletChainId
   /** Import this key, in the chain's usual export format. A new key is generated when absent. */
   private_key?: string
+  /** For `lightning`, and required there: the Nostr Wallet Connect URI. */
+  nwc_uri?: string
+}
+
+export interface LightningBalance {
+  balance_msat: number | null
+  info: { alias?: string; network?: string; pubkey?: string; methods?: string[] } | null
+  wallet_pubkey: string
+  relays: string[]
+}
+
+/** A Lightning wallet's balance, asked live over its connection. */
+export function lightningBalance(id: string): Promise<LightningBalance> {
+  return request<LightningBalance>(`/api/v1/wallets/${encodeURIComponent(id)}/balance`)
 }
 
 export function createWallet(body: CreateWallet): Promise<Wallet> {
@@ -529,6 +543,10 @@ export interface WalletSignature {
   value_wei: string | null
   cost_wei: string | null
   tx_hash: string | null
+  /** Lightning payments: pending, paid or unknown (no answer; counted as paid). */
+  status?: string | null
+  /** Lightning routing fee, in msat, once paid. */
+  fee?: string | null
   token: { contract: string; function: string | null; to: string | null; amount: string | null } | null
   agent: { subject: string; device: string | null; instance: string | null }
   created_at: string

@@ -14,6 +14,11 @@
 //! XRP Ledger. Its grants' limits, and what an agent sends to have signed, take
 //! that chain's shape: EIP-1559 fields and wei for EVM, the chain's own fields and
 //! smallest unit for the others.
+//!
+//! A Lightning wallet is different: it holds a Nostr Wallet Connect connection to
+//! a Lightning wallet the owner runs, and an agent asks secretd to *pay* an
+//! invoice (secretd checks the grant and sends the request), since a Lightning
+//! payment cannot be signed offline and broadcast later.
 
 // Handlers return a ready `Response` as the error of their small helpers.
 #![allow(clippy::result_large_err)]
@@ -38,10 +43,11 @@ use super::router::{require_auth, NativeState};
 use crate::auth::kith::{AgentPrincipal, KithAgentVerifier};
 use crate::auth::{Claims, KeyScope};
 use crate::wallet::{
-    self,
+    self, bolt11,
     chain::{Chain, WalletKey},
     evm::{hex_decode_0x, hex_encode, Address, Eip1559Tx},
     native::{self, NativeTx},
+    nwc,
     policy::{parse_amount, Checked, Delegate, GrantLimits, NativeSpend},
 };
 
@@ -74,6 +80,7 @@ pub fn wallet_router(state: WalletState) -> Router {
         )
         .route("/api/v1/wallets/:id/grants/:grant_id", delete(revoke_grant))
         .route("/api/v1/wallets/:id/signatures", get(list_signatures))
+        .route("/api/v1/wallets/:id/balance", get(lightning_balance))
         .layer(middleware::from_fn(require_wallet_admin))
         .layer(middleware::from_fn_with_state(
             state.native.clone(),
@@ -89,6 +96,10 @@ pub fn wallet_router(state: WalletState) -> Router {
         .route(
             "/api/v1/agent/wallets/:id/messages",
             post(agent_sign_message),
+        )
+        .route(
+            "/api/v1/agent/wallets/:id/invoices",
+            post(agent_make_invoice),
         );
 
     let seeds = super::wallet_seeds::seed_router(&state);
@@ -196,10 +207,14 @@ pub(super) const WALLET_COLS: &str =
 #[serde(deny_unknown_fields)]
 pub struct CreateWallet {
     pub name: String,
-    /// `evm` (the default), `bitcoin`, `bitcoin-testnet`, `solana`, `stellar` or
-    /// `xrpl`.
+    /// `evm` (the default), `bitcoin`, `bitcoin-testnet`, `solana`, `stellar`,
+    /// `xrpl` or `lightning`.
     #[serde(default)]
     pub chain: Option<String>,
+    /// For `lightning`, and required there: the Nostr Wallet Connect URI
+    /// (`nostr+walletconnect://…`) the Lightning wallet gave for this connection.
+    #[serde(default)]
+    pub nwc_uri: Option<String>,
     /// Import this key, in the chain's usual export format (see
     /// [`WalletKey::import`]). A new key is generated when absent.
     #[serde(default)]
@@ -228,26 +243,23 @@ async fn create_wallet(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let imported = body.private_key.is_some();
-    let key = match body.private_key.as_deref() {
-        // Import errors never repeat the key.
-        Some(k) => match WalletKey::import(chain, k) {
-            Ok(k) => k,
-            Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-        },
-        None => WalletKey::generate(chain.curve()),
-    };
-    let address = match key.address(chain) {
-        Ok(a) => a,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
     // The id is chosen here so the sealed key can be bound to it.
     let wallet_id = Uuid::new_v4();
-    let sealed = match wallet::seal_wallet_key(&s.native.crypto, org, wallet_id, chain, &key) {
-        Ok(b) => b,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let imported = body.private_key.is_some() || body.nwc_uri.is_some();
+    let sealed = if chain == Chain::Lightning {
+        seal_connection(&s, org, wallet_id, &body)
+    } else if body.nwc_uri.is_some() {
+        Err(err(
+            StatusCode::BAD_REQUEST,
+            "nwc_uri is only for Lightning wallets",
+        ))
+    } else {
+        seal_new_key(&s, org, wallet_id, chain, body.private_key.as_deref())
     };
-    drop(key);
+    let (sealed, address) = match sealed {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     let row = sqlx::query(&format!(
         "INSERT INTO wallets (id, org_id, name, chain, address, key_sealed, kek_id, created_by)
@@ -285,6 +297,57 @@ async fn create_wallet(
         Err(sqlx::Error::Database(d)) if d.is_unique_violation() => wallet_conflict(&*d, name),
         Err(e) => db_err(e),
     }
+}
+
+/// Generate or import a key for a new wallet, and seal it: `(sealed, address)`.
+fn seal_new_key(
+    s: &WalletState,
+    org: Uuid,
+    wallet_id: Uuid,
+    chain: Chain,
+    private_key: Option<&str>,
+) -> Result<(Vec<u8>, String), Response> {
+    let key = match private_key {
+        // Import errors never repeat the key.
+        Some(k) => {
+            WalletKey::import(chain, k).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+        }
+        None => WalletKey::generate(chain.curve()),
+    };
+    let address = key
+        .address(chain)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let sealed = wallet::seal_wallet_key(&s.native.crypto, org, wallet_id, chain, &key)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((sealed, address))
+}
+
+/// Seal a new Lightning wallet's connection: `(sealed, address)`, the address
+/// being the connection's client public key.
+fn seal_connection(
+    s: &WalletState,
+    org: Uuid,
+    wallet_id: Uuid,
+    body: &CreateWallet,
+) -> Result<(Vec<u8>, String), Response> {
+    if body.private_key.is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "a Lightning wallet takes nwc_uri, not private_key",
+        ));
+    }
+    let uri = body.nwc_uri.as_deref().ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "a Lightning wallet needs nwc_uri: the Nostr Wallet Connect URI from your Lightning wallet",
+        )
+    })?;
+    // Errors never repeat the URI's secret.
+    let conn = nwc::Connection::parse(uri)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("nwc_uri: {e}")))?;
+    let sealed = wallet::seal_nwc(&s.native.crypto, org, wallet_id, &conn)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((sealed, conn.client_pubkey()))
 }
 
 async fn list_wallets(
@@ -453,23 +516,28 @@ async fn export_key(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let same = chain
-        .normalize_address(&body.confirm_address)
-        .is_ok_and(|a| a == address);
+    let same = if chain == Chain::Lightning {
+        body.confirm_address.trim().eq_ignore_ascii_case(&address)
+    } else {
+        chain
+            .normalize_address(&body.confirm_address)
+            .is_ok_and(|a| a == address)
+    };
     if !same {
         return err(
             StatusCode::BAD_REQUEST,
             "confirm_address must be this wallet's address",
         );
     }
-    let key = match wallet::open_wallet_key(
-        &s.native.crypto,
-        &row.get::<Vec<u8>, _>("key_sealed"),
-        org,
-        id,
-        chain,
-        &address,
-    ) {
+    let sealed: Vec<u8> = row.get("key_sealed");
+    // A Lightning wallet's "key" is its connection URI.
+    let opened = if chain == Chain::Lightning {
+        wallet::open_nwc(&s.native.crypto, &sealed, org, id, &address).map(|c| c.to_uri())
+    } else {
+        wallet::open_wallet_key(&s.native.crypto, &sealed, org, id, chain, &address)
+            .and_then(|k| k.export(chain))
+    };
+    let exported = match opened {
         Ok(k) => k,
         Err(e) => {
             tracing::error!("wallet {id}: {e}");
@@ -493,10 +561,6 @@ async fn export_key(
         json!({ "address": address }),
     )
     .await;
-    let exported = match key.export(chain) {
-        Ok(k) => k,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(json!({ "address": address, "chain": chain.as_str(),
@@ -732,7 +796,7 @@ async fn list_signatures(
         "SELECT id, grant_id, kind, chain_id, to_address, value_wei::text AS value_wei,
                 cost_wei::text AS cost_wei, tx_hash, agent_subject, agent_device,
                 agent_instance, created_at, token_contract, token_function, token_to,
-                token_amount::text AS token_amount
+                token_amount::text AS token_amount, status, fee::text AS fee
          FROM wallet_signatures WHERE wallet_id = $1 ORDER BY id DESC LIMIT 500",
     )
     .bind(id)
@@ -752,6 +816,10 @@ async fn list_signatures(
                         "value_wei": r.get::<Option<String>, _>("value_wei"),
                         "cost_wei": r.get::<Option<String>, _>("cost_wei"),
                         "tx_hash": r.get::<Option<String>, _>("tx_hash"),
+                        // Lightning payments: pending, paid or unknown, and the
+                        // routing fee (msat) once paid.
+                        "status": r.get::<Option<String>, _>("status"),
+                        "fee": r.get::<Option<String>, _>("fee"),
                         "token": r.get::<Option<String>, _>("token_contract").map(|c| json!({
                             "contract": c,
                             "function": r.get::<Option<String>, _>("token_function"),
@@ -919,6 +987,7 @@ enum Request {
 enum Parsed {
     Evm(Eip1559Tx),
     Native(NativeTx, NativeSpend),
+    Lightning(LnPayment, NativeSpend),
     Message(Vec<u8>),
 }
 
@@ -927,6 +996,10 @@ fn parse_request(chain: Chain, own: &str, req: Request) -> anyhow::Result<Parsed
         Request::Message(m) => {
             native::check_message(chain, &m)?;
             Parsed::Message(m)
+        }
+        Request::Tx(v) if chain == Chain::Lightning => {
+            let (pay, spend) = parse_payment(v)?;
+            Parsed::Lightning(pay, spend)
         }
         Request::Tx(v) if chain == Chain::Evm => {
             Parsed::Evm(serde_json::from_value::<SignTransaction>(v)?.into_tx()?)
@@ -1023,7 +1096,8 @@ async fn sign_for_agent(
                 };
                 limits.check_tx(t, spent, token_spent)
             }
-            (Parsed::Native(_, spend), GrantLimits::Native(limits)) => {
+            (Parsed::Native(_, spend), GrantLimits::Native(limits))
+            | (Parsed::Lightning(_, spend), GrantLimits::Native(limits)) => {
                 let spent = match sum_24h(
                     &mut tx,
                     "SELECT COALESCE(SUM(cost_wei), 0)::text FROM wallet_signatures
@@ -1080,6 +1154,9 @@ async fn sign_for_agent(
         .await;
         return err(StatusCode::FORBIDDEN, refusal);
     };
+    if let Parsed::Lightning(pay, _) = &req {
+        return pay_for_agent(s, tx, g, pay, p, who).await;
+    }
 
     let key = match wallet::open_wallet_key(
         &s.native.crypto,
@@ -1236,6 +1313,7 @@ fn sign_parsed(
                 ),
             )
         }
+        Parsed::Lightning(..) => anyhow::bail!("a Lightning payment is not signed"),
         Parsed::Message(m) => {
             let signature = match chain {
                 Chain::Evm => format!("0x{}", hex_encode(&key.secp()?.sign_message(m)?)),
@@ -1253,6 +1331,506 @@ fn sign_parsed(
             )
         }
     })
+}
+
+// ── Lightning ────────────────────────────────────────────────────────────────
+
+/// What an agent sends to pay an invoice from a Lightning wallet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayInvoice {
+    /// A BOLT 11 invoice (`lnbc…`; a `lightning:` prefix is fine).
+    pub invoice: String,
+    /// What to pay, in millisatoshis: required for an invoice that names no
+    /// amount, and must equal the amount of one that does.
+    #[serde(default)]
+    pub amount_msat: Option<Value>,
+}
+
+/// A checked request to pay an invoice.
+struct LnPayment {
+    /// The invoice as the wallet gets it: no prefix, lower case.
+    invoice: String,
+    decoded: bolt11::Invoice,
+    amount_msat: u64,
+}
+
+fn parse_payment(v: Value) -> anyhow::Result<(LnPayment, NativeSpend)> {
+    let req: PayInvoice = serde_json::from_value(v)?;
+    let decoded = bolt11::decode(&req.invoice)?;
+    let asked = req.amount_msat.as_ref().map(parse_amount).transpose()?;
+    let amount_msat = match (decoded.amount_msat, asked) {
+        (Some(a), None) => a,
+        (Some(a), Some(b)) if u128::from(a) == b => a,
+        (Some(_), Some(_)) => anyhow::bail!("amount_msat differs from the invoice's amount"),
+        (None, Some(b)) => {
+            u64::try_from(b).map_err(|_| anyhow::anyhow!("amount_msat is out of range"))?
+        }
+        (None, None) => anyhow::bail!("this invoice names no amount: give amount_msat"),
+    };
+    if amount_msat == 0 {
+        anyhow::bail!("amount_msat must be above zero");
+    }
+    if decoded.expires_at() <= Utc::now().timestamp().max(0) as u64 {
+        anyhow::bail!("this invoice has expired");
+    }
+    let invoice = req.invoice.trim().to_ascii_lowercase();
+    let invoice = invoice
+        .strip_prefix("lightning:")
+        .unwrap_or(&invoice)
+        .to_string();
+    let spend = NativeSpend {
+        network: Some(decoded.network),
+        recipients: vec![decoded.payee_hex()],
+        value: amount_msat.into(),
+        // Routing fees are known only once paid; they are added to the record then.
+        cost: amount_msat.into(),
+    };
+    Ok((
+        LnPayment {
+            invoice,
+            decoded,
+            amount_msat,
+        },
+        spend,
+    ))
+}
+
+/// How long to wait for a wallet service's answer: `SECRETD_NWC_TIMEOUT_SECS`,
+/// 60 by default, between 5 and 300.
+fn nwc_timeout() -> std::time::Duration {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let secs = *SECS.get_or_init(|| {
+        std::env::var("SECRETD_NWC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+            .clamp(5, 300)
+    });
+    std::time::Duration::from_secs(secs)
+}
+
+/// Pay a checked invoice through the wallet's connection. The payment is recorded
+/// (as pending, at its full amount) and committed before the wallet is asked, so
+/// the grant's 24-hour limit counts it while it is in flight; a refused payment
+/// is taken off the record, and one with no answer stays on it.
+async fn pay_for_agent(
+    s: &WalletState,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    g: &GrantRow,
+    pay: &LnPayment,
+    p: &AgentPrincipal,
+    who: Value,
+) -> Response {
+    let conn = match wallet::open_nwc(
+        &s.native.crypto,
+        &g.key_sealed,
+        g.org_id,
+        g.wallet_id,
+        &g.address,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("wallet {}: {e}", g.wallet_id);
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot open this wallet's connection",
+            );
+        }
+    };
+    let hash = pay.decoded.payment_hash_hex();
+    let payee = pay.decoded.payee_hex();
+    let amount = pay.amount_msat.to_string();
+    let record: i64 = match sqlx::query_scalar(
+        "INSERT INTO wallet_signatures
+            (wallet_id, grant_id, kind, to_address, value_wei, cost_wei, tx_hash, status,
+             agent_subject, agent_device, agent_instance, token_jti)
+         VALUES ($1, $2, 'payment', $3, $4::numeric, $4::numeric, $5, 'pending', $6, $7, $8, $9)
+         RETURNING id",
+    )
+    .bind(g.wallet_id)
+    .bind(g.id)
+    .bind(&payee)
+    .bind(&amount)
+    .bind(&hash)
+    .bind(&p.subject)
+    .bind(&p.device)
+    .bind(&p.instance)
+    .bind(&p.jti)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => return db_err(e),
+    };
+    if let Err(e) = tx.commit().await {
+        return db_err(e);
+    }
+
+    // An invoice without an amount is paid the amount the agent named.
+    let mut params = json!({ "invoice": pay.invoice });
+    if pay.decoded.amount_msat.is_none() {
+        params["amount"] = json!(pay.amount_msat);
+    }
+    let outcome = nwc::Client::new(&conn, nwc_timeout())
+        .request("pay_invoice", params)
+        .await;
+    drop(conn);
+
+    let pool = &s.native.pool;
+    let actor = || Actor {
+        id: None,
+        kind: "kith_agent",
+        email: None,
+    };
+    let target = Target {
+        kind: "wallet",
+        id: Some(g.wallet_id),
+        name: Some(&g.wallet_name),
+    };
+    let detail = json!({ "agent": who, "grant_id": g.id, "chain": "lightning",
+                         "network": pay.decoded.network, "payee": payee,
+                         "amount_msat": amount, "payment_hash": hash,
+                         "grant_expires_at": g.expires_at });
+    let with = |extra: Value| {
+        let mut d = detail.clone();
+        if let (Some(d), Value::Object(x)) = (d.as_object_mut(), extra) {
+            d.extend(x);
+        }
+        d
+    };
+    match outcome {
+        Ok(result) => {
+            let preimage = result
+                .get("preimage")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let fee = result.get("fees_paid").and_then(Value::as_u64).unwrap_or(0);
+            // A preimage that does not hash to the payment hash is no proof of
+            // payment; it is still counted as paid.
+            let proven = wallet::evm::hex_decode(&preimage)
+                .is_ok_and(|b| hex_encode(&wallet::chain::sha256(&b)) == hash);
+            if !proven {
+                tracing::warn!(
+                    "wallet {}: the wallet's preimage does not match payment {hash}",
+                    g.wallet_id
+                );
+            }
+            let cost = u128::from(pay.amount_msat) + u128::from(fee);
+            if let Err(e) = sqlx::query(
+                "UPDATE wallet_signatures SET status = 'paid', fee = $2::numeric,
+                        cost_wei = $3::numeric WHERE id = $1",
+            )
+            .bind(record)
+            .bind(fee.to_string())
+            .bind(cost.to_string())
+            .execute(pool)
+            .await
+            {
+                // Still 'pending', so still counted at its amount.
+                tracing::error!("payment {record}: cannot record its outcome: {e}");
+            }
+            audit::record(
+                pool,
+                Some(g.org_id),
+                actor(),
+                "wallet.pay",
+                target,
+                with(
+                    json!({ "fee_msat": fee.to_string(), "cost": cost.to_string(),
+                             "proven": proven }),
+                ),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "paid",
+                    "preimage": preimage,
+                    "proven": proven,
+                    "payment_hash": hash,
+                    "amount_msat": amount,
+                    "fees_paid_msat": fee.to_string(),
+                    "cost": cost.to_string(),
+                    "unit": "msat",
+                    "chain": "lightning",
+                    "from": g.address,
+                    "grant_id": g.id,
+                })),
+            )
+                .into_response()
+        }
+        Err(e @ (nwc::NwcError::Wallet { .. } | nwc::NwcError::NotSent(_))) => {
+            // Nothing was paid: take it off the record.
+            if let Err(e) = sqlx::query("DELETE FROM wallet_signatures WHERE id = $1")
+                .bind(record)
+                .execute(pool)
+                .await
+            {
+                tracing::error!("payment {record}: cannot take it off the record: {e}");
+            }
+            let (message, code) = match &e {
+                nwc::NwcError::Wallet { code, message } => (
+                    format!("the wallet did not pay: {code}: {message}"),
+                    Some(code.clone()),
+                ),
+                _ => {
+                    tracing::warn!("wallet {}: {e}", g.wallet_id);
+                    (
+                        "could not reach the wallet's relay; nothing was paid".to_string(),
+                        None,
+                    )
+                }
+            };
+            audit::record(
+                pool,
+                Some(g.org_id),
+                actor(),
+                "wallet.pay_failed",
+                target,
+                with(json!({ "reason": message })),
+            )
+            .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": message, "status": "failed", "code": code,
+                             "payment_hash": hash })),
+            )
+                .into_response()
+        }
+        Err(nwc::NwcError::Unknown(m)) => {
+            tracing::warn!("wallet {}: payment {hash}: {m}", g.wallet_id);
+            if let Err(e) =
+                sqlx::query("UPDATE wallet_signatures SET status = 'unknown' WHERE id = $1")
+                    .bind(record)
+                    .execute(pool)
+                    .await
+            {
+                tracing::error!("payment {record}: cannot record its outcome: {e}");
+            }
+            audit::record(
+                pool,
+                Some(g.org_id),
+                actor(),
+                "wallet.pay_unknown",
+                target,
+                with(json!({ "reason": m })),
+            )
+            .await;
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({
+                    "error": "no answer from the wallet: the payment may or may not have \
+                              been made, and counts against this grant's limits",
+                    "status": "unknown",
+                    "payment_hash": hash,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The answer to a request a wallet service refused or did not answer, for an
+/// administrator or agent. Nothing here was paid.
+fn nwc_failure(wallet_id: Uuid, e: nwc::NwcError) -> Response {
+    let message = match &e {
+        nwc::NwcError::Wallet { code, message } => format!("the wallet refused: {code}: {message}"),
+        nwc::NwcError::Unknown(_) => "no answer from the wallet in time".to_string(),
+        nwc::NwcError::NotSent(_) => "could not reach the wallet's relay".to_string(),
+    };
+    tracing::warn!("wallet {wallet_id}: {e}");
+    (StatusCode::BAD_GATEWAY, Json(json!({ "error": message }))).into_response()
+}
+
+/// A Lightning wallet's balance and what its wallet service says about itself,
+/// asked live over its connection.
+async fn lightning_balance(
+    State(s): State<WalletState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+    axum::Extension(scope): axum::Extension<KeyScope>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if !scope.allows_wallet(id) {
+        return wallet_out_of_scope();
+    }
+    let org = match org_of(&claims) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let row = match find_wallet(&s, org, id).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    if chain_of(&row).ok() != Some(Chain::Lightning) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "secretd asks for balances only of Lightning wallets; look on-chain ones up on the chain",
+        );
+    }
+    let address: String = row.get("address");
+    let conn = match wallet::open_nwc(
+        &s.native.crypto,
+        &row.get::<Vec<u8>, _>("key_sealed"),
+        org,
+        id,
+        &address,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("wallet {id}: {e}");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot open this wallet's connection",
+            );
+        }
+    };
+    let client = nwc::Client::new(&conn, nwc_timeout().min(std::time::Duration::from_secs(20)));
+    let balance = match client.request("get_balance", json!({})).await {
+        Ok(v) => v,
+        Err(e) => return nwc_failure(id, e),
+    };
+    // Optional in NIP-47: a wallet may not allow it for this connection.
+    let info = client.request("get_info", json!({})).await.ok();
+    Json(json!({
+        "balance_msat": balance.get("balance").and_then(Value::as_u64),
+        "info": info.map(|i| json!({
+            "alias": i.get("alias"),
+            "network": i.get("network"),
+            "pubkey": i.get("pubkey"),
+            "methods": i.get("methods"),
+        })),
+        "wallet_pubkey": conn.wallet,
+        "relays": conn.relays,
+    }))
+    .into_response()
+}
+
+/// What an agent sends to have its Lightning wallet make an invoice.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakeInvoice {
+    pub amount_msat: Value,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Seconds until it expires.
+    #[serde(default)]
+    pub expiry: Option<u32>,
+}
+
+/// Have a Lightning wallet make an invoice, so the agent can be paid. Receiving
+/// spends nothing, so any live grant on the wallet allows it.
+async fn agent_make_invoice(
+    State(s): State<WalletState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<MakeInvoice>,
+) -> Response {
+    let p = match agent(&s, &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let rows = sqlx::query(&format!(
+        "{LIVE_GRANTS} AND g.wallet_id = $3 ORDER BY g.created_at"
+    ))
+    .bind(&p.issuer)
+    .bind(&p.subject)
+    .bind(id)
+    .fetch_all(&s.native.pool)
+    .await;
+    let g = match rows {
+        Ok(rows) => rows
+            .iter()
+            .filter_map(parse_grant)
+            .find(|g| g.delegate.matches(&p)),
+        Err(e) => return db_err(e),
+    };
+    let Some(g) = g else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no wallet granted to you with that id",
+        );
+    };
+    if g.chain != Chain::Lightning {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "only a Lightning wallet makes invoices",
+        );
+    }
+    let amount = match parse_amount(&body.amount_msat)
+        .ok()
+        .and_then(|a| u64::try_from(a).ok())
+        .filter(|a| *a > 0)
+    {
+        Some(a) => a,
+        None => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "amount_msat must be a whole number above zero",
+            )
+        }
+    };
+    let description = body.description.unwrap_or_default();
+    if description.len() > 639 {
+        return err(StatusCode::BAD_REQUEST, "description is too long");
+    }
+    let conn = match wallet::open_nwc(
+        &s.native.crypto,
+        &g.key_sealed,
+        g.org_id,
+        g.wallet_id,
+        &g.address,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("wallet {id}: {e}");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot open this wallet's connection",
+            );
+        }
+    };
+    let mut params = json!({ "amount": amount, "description": description });
+    if let Some(x) = body.expiry {
+        params["expiry"] = json!(x);
+    }
+    let made = nwc::Client::new(&conn, nwc_timeout())
+        .request("make_invoice", params)
+        .await;
+    let made = match made {
+        Ok(v) => v,
+        Err(e) => return nwc_failure(id, e),
+    };
+    let invoice = made.get("invoice").and_then(Value::as_str).unwrap_or("");
+    audit::record(
+        &s.native.pool,
+        Some(g.org_id),
+        Actor {
+            id: None,
+            kind: "kith_agent",
+            email: None,
+        },
+        "wallet.make_invoice",
+        Target {
+            kind: "wallet",
+            id: Some(id),
+            name: Some(&g.wallet_name),
+        },
+        json!({ "agent": { "subject": p.subject, "device": p.device, "instance": p.instance,
+                           "jti": p.jti, "issuer": p.issuer },
+                "grant_id": g.id, "amount_msat": amount.to_string(),
+                "payment_hash": made.get("payment_hash") }),
+    )
+    .await;
+    Json(json!({
+        "invoice": invoice,
+        "payment_hash": made.get("payment_hash"),
+        "amount_msat": amount.to_string(),
+        "expires_at": made.get("expires_at"),
+        "grant_id": g.id,
+    }))
+    .into_response()
 }
 
 /// A 24-hour total from `wallet_signatures`, as a `u128`. A total that does not fit

@@ -135,7 +135,11 @@ function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreat
   const invalidate = useInvalidateWallets()
   const mutation = useMutation({
     mutationFn: () =>
-      createWallet({ name: name.trim(), chain, ...(mode === 'import' ? { private_key: key.trim() } : {}) }),
+      createWallet({
+        name: name.trim(),
+        chain,
+        ...(nwc ? { nwc_uri: key.trim() } : mode === 'import' ? { private_key: key.trim() } : {}),
+      }),
     gcTime: 0, // the request held a key
     onSuccess: (w) => {
       setKey('')
@@ -145,17 +149,21 @@ function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreat
     },
     onError: (err: Error) => toast(errorText(err), 'error'),
   })
-  const ready = name.trim() && (mode === 'generate' || key.trim())
+  // A Lightning wallet is always imported: it is a connection to a wallet elsewhere.
+  const nwc = !!walletChain(chain).nwc
+  const ready = name.trim() && ((mode === 'generate' && !nwc) || key.trim())
   return (
     <FormShell title="New wallet" onClose={onClose} onSubmit={() => ready && !mutation.isPending && mutation.mutate()}>
-      <ModeToggle
-        value={mode}
-        onChange={setMode}
-        options={[
-          { value: 'generate', label: 'Generate a new key' },
-          { value: 'import', label: 'Import a private key' },
-        ]}
-      />
+      {!nwc && (
+        <ModeToggle
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'generate', label: 'Generate a new key' },
+            { value: 'import', label: 'Import a private key' },
+          ]}
+        />
+      )}
       <label className="block">
         <span className="block text-xs text-muted mb-1.5">Name</span>
         <input
@@ -168,9 +176,11 @@ function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreat
         />
       </label>
       <ChainSelect value={chain} onChange={setChain} />
-      {mode === 'import' && (
+      {(mode === 'import' || nwc) && (
         <label className="block">
-          <span className="block text-xs text-muted mb-1.5">Private key: {walletChain(chain).keyHint}</span>
+          <span className="block text-xs text-muted mb-1.5">
+            {nwc ? 'Connection URI' : 'Private key'}: {walletChain(chain).keyHint}
+          </span>
           <input
             type="password"
             value={key}
@@ -188,7 +198,7 @@ function CreateWalletForm({ onClose, onCreated }: { onClose: () => void; onCreat
       <div className="flex gap-2 pt-1">
         <button type="submit" disabled={!ready || mutation.isPending} className={PRIMARY_BUTTON}>
           {mutation.isPending ? <Loader2 size={12} className="animate-spin" /> : <WalletIcon size={12} />}
-          {mode === 'import' ? 'Import wallet' : 'Create wallet'}
+          {nwc ? 'Connect wallet' : mode === 'import' ? 'Import wallet' : 'Create wallet'}
         </button>
         <button type="button" onClick={onClose} className={SECONDARY_BUTTON}>
           Cancel
@@ -273,7 +283,7 @@ function CreateSeedForm({ onClose, onCreated }: { onClose: () => void; onCreated
       <div>
         <span className="block text-xs text-muted mb-1.5">Derive accounts on</span>
         <div className="flex flex-wrap gap-x-4 gap-y-2">
-          {WALLET_CHAINS.map((c) => (
+          {WALLET_CHAINS.filter((c) => !c.nwc).map((c) => (
             <label key={c.id} className="flex items-center gap-1.5 text-xs text-txt" title={c.path.replace('{i}', '0')}>
               <input
                 type="checkbox"
@@ -397,6 +407,7 @@ function DeriveForm({ seed, onClose }: { seed: WalletSeed; onClose: () => void }
             setChain(c)
             setPath(walletChain(c).path.replace('{i}', '0'))
           }}
+          only={(c) => !c.nwc}
         />
         {mode === 'index' && (
           <label className="block">

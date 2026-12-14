@@ -157,13 +157,16 @@ pub fn account_path(chain: Chain, account: u32) -> Option<(String, Prefix, Prefi
         Chain::Bitcoin => (format!("m/84'/0'/{account}'"), Prefix::ZPUB, Prefix::XPUB),
         Chain::BitcoinTestnet => (format!("m/84'/1'/{account}'"), VPUB, Prefix::TPUB),
         Chain::Xrpl => (format!("m/44'/144'/{account}'"), Prefix::XPUB, Prefix::XPUB),
-        Chain::Solana | Chain::Stellar => return None,
+        Chain::Solana | Chain::Stellar | Chain::Lightning => return None,
     })
 }
 
 impl Seed {
     /// The extended public key of `chain`'s account `account` (BIP-32 chains only).
     pub fn account_xpub(&self, chain: Chain, account: u32) -> Result<AccountXpub> {
+        if !chain.has_key() {
+            bail!("{chain} wallets are not seed accounts");
+        }
         let Some((path, slip132, generic)) = account_path(chain, account) else {
             bail!("{chain} keys are ed25519 (SLIP-10), which has no extended public keys");
         };
@@ -185,6 +188,9 @@ impl Seed {
 
 /// Parse a path for `chain`: SLIP-10 ed25519 derivation has only hardened steps.
 pub fn parse_path_for(chain: Chain, s: &str) -> Result<DerivationPath> {
+    if !chain.has_key() {
+        bail!("{chain} wallets are Nostr Wallet Connect connections, not seed accounts");
+    }
     let path = parse_path(s)?;
     if chain.curve() == Curve::Ed25519 && path.iter().any(|c| !c.is_hardened()) {
         bail!(
