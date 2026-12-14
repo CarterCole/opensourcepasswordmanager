@@ -5,11 +5,13 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use super::chain::Chain;
 use super::erc20::{self, Amount, Call};
 use super::evm::{Address, Eip1559Tx};
 use crate::auth::kith::{is_instance_label, AgentPrincipal};
 
-/// A wei amount: a decimal string, a `0x` hex string, or a JSON integer.
+/// An amount in a chain's smallest unit (wei, sat, lamport, stroop, drop): a
+/// decimal string, a `0x` hex string, or a JSON integer.
 pub fn parse_amount(v: &serde_json::Value) -> Result<u128> {
     if let Some(n) = v.as_u64() {
         return Ok(n as u128);
@@ -25,7 +27,7 @@ pub fn parse_amount(v: &serde_json::Value) -> Result<u128> {
         u128::from_str_radix(h, 16)
     } else {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            bail!("amount {s:?} is not a whole number of wei");
+            bail!("amount {s:?} is not a whole number");
         }
         s.parse::<u128>()
     };
@@ -458,6 +460,205 @@ impl Limits {
             Ok(())
         } else {
             Err(Denied("this grant does not allow signing messages".into()))
+        }
+    }
+}
+
+// ── Other chains ─────────────────────────────────────────────────────────────
+
+/// Addresses on a chain other than EVM, in canonical form, or `"*"` for any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressList {
+    Any,
+    Only(Vec<String>),
+}
+
+impl AddressList {
+    pub fn allows(&self, address: &str) -> bool {
+        match self {
+            AddressList::Any => true,
+            AddressList::Only(list) => list.iter().any(|a| a == address),
+        }
+    }
+}
+
+impl Serialize for AddressList {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            AddressList::Any => s.serialize_str("*"),
+            AddressList::Only(a) => a.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AddressList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::String(s) if s == "*" => Ok(AddressList::Any),
+            serde_json::Value::Array(a) => a
+                .into_iter()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => Ok(s),
+                    _ => Err(D::Error::custom("recipient must be an address")),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(AddressList::Only),
+            _ => Err(D::Error::custom(
+                r#"to must be a list of addresses, or "*" for any"#,
+            )),
+        }
+    }
+}
+
+/// Most addresses one grant's `to` may list.
+pub const MAX_RECIPIENTS: usize = 256;
+
+/// What a grant allows on Bitcoin, Solana, Stellar or the XRP Ledger. Amounts are
+/// in the chain's smallest unit: sat, lamport, stroop or drop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeLimits {
+    /// Stellar only, and required there: the networks it may sign for, `public`
+    /// and/or `testnet`. (A Bitcoin wallet is on one network; Solana and XRP
+    /// transactions do not name one.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+    /// Recipients: a list of addresses, or `"*"` for any. Bitcoin change (an
+    /// output back to the wallet) is not a recipient.
+    pub to: AddressList,
+    /// Most one transaction may cost: what it sends to others plus its fee.
+    #[serde(with = "amount")]
+    pub max_per_tx: u128,
+    /// Most all transactions signed under this grant may cost in any 24 hours.
+    #[serde(default, with = "amount::opt", skip_serializing_if = "Option::is_none")]
+    pub max_per_day: Option<u128>,
+    /// Allow signed messages (BIP-137 on Bitcoin, off-chain text on Solana,
+    /// SEP-53 on Stellar). Not available on the XRP Ledger.
+    #[serde(default)]
+    pub allow_message_signing: bool,
+}
+
+/// What a transaction on another chain spends, as [`NativeLimits`] checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSpend {
+    /// The network it is signed for, where the chain has one (Stellar).
+    pub network: Option<&'static str>,
+    /// Who it pays, in canonical form (not the wallet itself).
+    pub recipients: Vec<String>,
+    /// What it sends to them.
+    pub value: u128,
+    /// What it sends plus its fee.
+    pub cost: u128,
+}
+
+impl NativeLimits {
+    /// Check the limits for a wallet on `chain`, and put its addresses in
+    /// canonical form.
+    pub fn validate(&mut self, chain: Chain) -> Result<()> {
+        if chain == Chain::Stellar {
+            if self.networks.is_empty() {
+                bail!(r#"networks must name the Stellar networks it covers: "public", "testnet""#);
+            }
+            for n in &self.networks {
+                super::xlm::Network::parse(n)?;
+            }
+            self.networks.sort();
+            self.networks.dedup();
+        } else if !self.networks.is_empty() {
+            bail!("networks is only for Stellar wallets");
+        }
+        if let AddressList::Only(list) = &mut self.to {
+            if list.is_empty() {
+                bail!(r#"to must list at least one address, or be "*""#);
+            }
+            if list.len() > MAX_RECIPIENTS {
+                bail!("to may list at most {MAX_RECIPIENTS} addresses");
+            }
+            for a in list.iter_mut() {
+                *a = chain.normalize_address(a)?;
+            }
+        }
+        if let Some(day) = self.max_per_day {
+            if day < self.max_per_tx {
+                bail!("max_per_day is below max_per_tx");
+            }
+        }
+        if chain == Chain::Xrpl && self.allow_message_signing {
+            bail!("the XRP Ledger has no message-signing standard: allow_message_signing must be false");
+        }
+        Ok(())
+    }
+
+    /// Check a transaction, given what the grant has spent in the last 24 hours.
+    pub fn check(&self, spend: &NativeSpend, spent_24h: u128) -> Result<(), Denied> {
+        let deny = |m: &str| Err(Denied(m.to_string()));
+        if let Some(n) = spend.network {
+            if !self.networks.iter().any(|x| x == n) {
+                return deny("this grant does not cover that network");
+            }
+        }
+        if spend.recipients.iter().any(|r| !self.to.allows(r)) {
+            return deny("this grant does not allow sending to that address");
+        }
+        if spend.cost > self.max_per_tx {
+            return deny("transaction may cost more than this grant allows per transaction");
+        }
+        if let Some(day) = self.max_per_day {
+            if spent_24h.checked_add(spend.cost).is_none_or(|t| t > day) {
+                return deny("transaction would pass this grant's 24-hour limit");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_message(&self) -> Result<(), Denied> {
+        if self.allow_message_signing {
+            Ok(())
+        } else {
+            Err(Denied("this grant does not allow signing messages".into()))
+        }
+    }
+}
+
+/// A grant's limits, in the shape for its wallet's chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum GrantLimits {
+    Evm(Limits),
+    Native(NativeLimits),
+}
+
+impl GrantLimits {
+    /// Limits an administrator gave for a wallet on `chain`: parsed and checked.
+    pub fn parse(chain: Chain, v: serde_json::Value) -> Result<Self> {
+        match chain {
+            Chain::Evm => {
+                let l: Limits = serde_json::from_value(v)?;
+                l.validate()?;
+                Ok(GrantLimits::Evm(l))
+            }
+            _ => {
+                let mut l: NativeLimits = serde_json::from_value(v)?;
+                l.validate(chain)?;
+                Ok(GrantLimits::Native(l))
+            }
+        }
+    }
+
+    /// Limits as stored. `None` if they no longer parse: such a grant grants
+    /// nothing.
+    pub fn stored(chain: Chain, v: serde_json::Value) -> Option<Self> {
+        match chain {
+            Chain::Evm => serde_json::from_value(v).ok().map(GrantLimits::Evm),
+            _ => serde_json::from_value(v).ok().map(GrantLimits::Native),
+        }
+    }
+
+    pub fn check_message(&self) -> Result<(), Denied> {
+        match self {
+            GrantLimits::Evm(l) => l.check_message(),
+            GrantLimits::Native(l) => l.check_message(),
         }
     }
 }

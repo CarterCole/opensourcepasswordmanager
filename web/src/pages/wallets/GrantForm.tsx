@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Bot, Loader2, Plus, Trash2, X } from 'lucide-react'
 import { createGrant, type CreateGrant, type Recipients, type TokenLimit } from '../../api/client'
 import { useToast } from '../../components/Toast'
-import { ADDRESS_RE, CHAINS, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON, errorText, parseUnits } from './common'
+import { ADDRESS_RE, CHAINS, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON, errorText, parseUnits, walletChain } from './common'
 
 const LIFETIMES: { value: string; label: string; days: number | null }[] = [
   { value: '1d', label: '1 day', days: 1 },
@@ -49,20 +49,23 @@ function newToken(chainId: number | undefined): TokenState {
   }
 }
 
-/** Addresses, one per line or comma-separated. Throws on anything else. */
-function parseAddresses(text: string, what: string): string[] {
+/**
+ * Addresses, one per line or comma-separated. EVM addresses are checked here;
+ * other chains' addresses are checked (and put in canonical form) by the server.
+ */
+function parseAddresses(text: string, what: string, evm = true): string[] {
   const list = text
     .split(/[\s,]+/)
     .map((a) => a.trim())
     .filter(Boolean)
   if (list.length === 0) throw new Error(`${what}: list at least one address, or allow any`)
-  const bad = list.find((a) => !ADDRESS_RE.test(a))
+  const bad = evm ? list.find((a) => !ADDRESS_RE.test(a)) : undefined
   if (bad) throw new Error(`${what}: "${bad}" is not an address (0x and 40 hex digits)`)
   return list
 }
 
-function recipients(r: RecipientState, what: string): Recipients {
-  return r.any ? '*' : parseAddresses(r.list, what)
+function recipients(r: RecipientState, what: string, evm = true): Recipients {
+  return r.any ? '*' : parseAddresses(r.list, what, evm)
 }
 
 function RecipientsField({
@@ -70,11 +73,13 @@ function RecipientsField({
   value,
   onChange,
   anyLabel,
+  placeholder = '0x… (one per line)',
 }: {
   label: string
   value: RecipientState
   onChange: (v: RecipientState) => void
   anyLabel: string
+  placeholder?: string
 }) {
   return (
     <div>
@@ -95,7 +100,7 @@ function RecipientsField({
           onChange={(e) => onChange({ ...value, list: e.target.value })}
           rows={2}
           spellCheck={false}
-          placeholder="0x… (one per line)"
+          placeholder={placeholder}
           className={`${INPUT} font-mono text-xs`}
         />
       )}
@@ -125,7 +130,19 @@ function Check({
   )
 }
 
-export function GrantForm({ walletId, onClose }: { walletId: string; onClose: () => void }) {
+export function GrantForm({
+  walletId,
+  chain = 'evm',
+  onClose,
+}: {
+  walletId: string
+  /** The wallet's chain: EVM grants name chain ids and tokens; others do not. */
+  chain?: string
+  onClose: () => void
+}) {
+  const native = chain !== 'evm'
+  const info = walletChain(chain)
+  const [networks, setNetworks] = useState<string[]>(['public'])
   const [subject, setSubject] = useState('')
   const [device, setDevice] = useState('')
   const [instance, setInstance] = useState('')
@@ -159,6 +176,27 @@ export function GrantForm({ walletId, onClose }: { walletId: string; onClose: ()
 
   const build = (): CreateGrant => {
     if (!subject.trim().startsWith('did:')) throw new Error('Agent identity must be a DID, like did:kith:…')
+    if (native) {
+      if (chain === 'stellar' && networks.length === 0) throw new Error('Choose at least one Stellar network')
+      const days = LIFETIMES.find((l) => l.value === lifetime)?.days ?? null
+      return {
+        delegate: {
+          subject: subject.trim(),
+          device: device.trim() || null,
+          instance: instance.trim() || null,
+          require_agent: requireAgent,
+        },
+        limits: {
+          ...(chain === 'stellar' ? { networks } : {}),
+          to: recipients(to, 'Recipients', false),
+          max_per_tx: parseUnits(maxPerTx, info.decimals),
+          max_per_day: maxPerDay.trim() ? parseUnits(maxPerDay, info.decimals) : null,
+          allow_message_signing: messageSigning,
+        },
+        expires_at: days === null ? null : new Date(Date.now() + days * 86_400_000).toISOString(),
+        note: note.trim() || null,
+      }
+    }
     const chains = allChains()
     if (chains.length === 0) throw new Error('Choose at least one chain')
     const tokenLimits: TokenLimit[] = tokens.map((t, i) => {
@@ -297,6 +335,65 @@ export function GrantForm({ walletId, onClose }: { walletId: string; onClose: ()
           />
         </fieldset>
 
+        {native && (
+          <fieldset className="space-y-3">
+            <legend className="text-xs font-medium text-txt uppercase tracking-widest mb-2">{info.name}</legend>
+            {chain === 'stellar' && (
+              <div className="flex gap-4 text-xs text-txt">
+                {['public', 'testnet'].map((n) => (
+                  <label key={n} className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={networks.includes(n)}
+                      onChange={(e) =>
+                        setNetworks((ns) => (e.target.checked ? [...ns, n] : ns.filter((x) => x !== n)))
+                      }
+                    />
+                    {n === 'public' ? 'Public network' : 'Testnet'}
+                  </label>
+                ))}
+              </div>
+            )}
+            <RecipientsField
+              label="Recipients"
+              value={to}
+              onChange={setTo}
+              anyLabel="Any address"
+              placeholder="Addresses, one per line"
+            />
+            <div className="grid grid-cols-2 gap-4">
+              <label className="block">
+                <span className="block text-xs text-muted mb-1.5">Max per transaction, fee included ({info.coin})</span>
+                <input value={maxPerTx} onChange={(e) => setMaxPerTx(e.target.value)} inputMode="decimal" className={INPUT} />
+              </label>
+              <label className="block">
+                <span className="block text-xs text-muted mb-1.5">Max per 24 hours ({info.coin}, optional)</span>
+                <input
+                  value={maxPerDay}
+                  onChange={(e) => setMaxPerDay(e.target.value)}
+                  placeholder="No daily cap"
+                  inputMode="decimal"
+                  className={INPUT}
+                />
+              </label>
+            </div>
+            <p className="text-xs text-muted">
+              Only {info.coin} transfers are signed. {chain.startsWith('bitcoin') ? 'Change back to the wallet is not counted. ' : ''}
+              Amounts have {info.decimals} decimals.
+            </p>
+            {info.messages && (
+              <Check
+                checked={messageSigning}
+                onChange={setMessageSigning}
+                label={`Allow ${info.messages}`}
+                hint="A signed message can be an off-chain authorization, such as a sign-in."
+              />
+            )}
+          </fieldset>
+        )}
+
+        {!native && (
+        <>
         <fieldset className="space-y-3">
           <legend className="text-xs font-medium text-txt uppercase tracking-widest mb-2">Chains</legend>
           <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -489,6 +586,9 @@ export function GrantForm({ walletId, onClose }: { walletId: string; onClose: ()
             Add token
           </button>
         </fieldset>
+
+        </>
+        )}
 
         <fieldset className="grid grid-cols-2 gap-4">
           <legend className="text-xs font-medium text-txt uppercase tracking-widest mb-2 col-span-2">Grant</legend>

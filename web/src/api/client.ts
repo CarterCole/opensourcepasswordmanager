@@ -400,9 +400,14 @@ export function getWallet(id: string): Promise<Wallet> {
   return request<Wallet>(`/api/v1/wallets/${encodeURIComponent(id)}`)
 }
 
+/** `evm`, `bitcoin`, `bitcoin-testnet`, `solana`, `stellar` or `xrpl`. */
+export type WalletChainId = string
+
 export interface CreateWallet {
   name: string
-  /** Import this key (64 hex digits). A new key is generated when absent. */
+  /** Default `evm`. */
+  chain?: WalletChainId
+  /** Import this key, in the chain's usual export format. A new key is generated when absent. */
   private_key?: string
 }
 
@@ -416,6 +421,8 @@ export function archiveWallet(id: string): Promise<void> {
 
 export interface ExportedKey {
   address: string
+  chain: WalletChainId
+  /** In the chain's usual format: hex (EVM, XRP), WIF (Bitcoin), Base58 keypair (Solana), S… (Stellar). */
   private_key: string
 }
 
@@ -460,12 +467,26 @@ export interface Limits {
   allow_message_signing?: boolean
 }
 
+/** Limits for a wallet on a chain other than EVM. Amounts in the chain's smallest unit. */
+export interface NativeLimits {
+  /** Stellar only: `public` and/or `testnet`. */
+  networks?: string[]
+  to: Recipients
+  max_per_tx: string
+  max_per_day?: string | null
+  allow_message_signing?: boolean
+}
+
+export function isEvmLimits(l: Limits | NativeLimits): l is Limits {
+  return 'chain_ids' in l
+}
+
 export interface Grant {
   id: string
   wallet_id: string
   issuer: string
   delegate: Delegate
-  limits: Limits
+  limits: Limits | NativeLimits
   note: string | null
   created_at: string
   expires_at: string | null
@@ -474,7 +495,7 @@ export interface Grant {
 
 export interface CreateGrant {
   delegate: Delegate
-  limits: Limits
+  limits: Limits | NativeLimits
   expires_at?: string | null
   note?: string | null
 }
@@ -524,7 +545,8 @@ export function listWalletSignatures(walletId: string): Promise<WalletSignature[
 export interface WalletSeed {
   id: string
   name: string
-  chain: string
+  /** The chains it has accounts on. */
+  chains: WalletChainId[]
   words: number
   has_passphrase: boolean
   first_address: string
@@ -544,8 +566,10 @@ export interface CreateSeed {
   /** Words in a generated mnemonic. */
   words?: number
   passphrase?: string
-  /** Accounts to derive now, from index 0. */
+  /** Accounts to derive now on each chain, from index 0. */
   accounts?: number
+  /** Default `["evm"]`. */
+  chains?: WalletChainId[]
 }
 
 export function createSeed(body: CreateSeed): Promise<WalletSeed> {
@@ -553,6 +577,8 @@ export function createSeed(body: CreateSeed): Promise<WalletSeed> {
 }
 
 export interface DeriveAccount {
+  /** Default `evm`. */
+  chain?: WalletChainId
   index?: number
   path?: string
   name?: string
@@ -567,6 +593,25 @@ export function deriveAccount(seedId: string, body: DeriveAccount): Promise<Wall
 
 export function archiveSeed(seedId: string): Promise<void> {
   return request<void>(`/api/v1/wallet-seeds/${encodeURIComponent(seedId)}`, { method: 'DELETE' })
+}
+
+export interface AccountXpub {
+  chain: WalletChainId
+  path: string
+  /** SLIP-132 form: zpub (Bitcoin), vpub (testnet), xpub (EVM, XRP). */
+  extended_key: string
+  xpub: string
+  fingerprint: string
+  /** Bitcoin only: receive and change output descriptors. */
+  descriptors?: string[]
+}
+
+/** An account's extended public key, for a watch-only wallet. BIP-32 chains only. */
+export function seedXpub(seedId: string, chain: WalletChainId, account = 0): Promise<AccountXpub> {
+  return request<AccountXpub>(`/api/v1/wallet-seeds/${encodeURIComponent(seedId)}/xpub`, {
+    method: 'POST',
+    body: JSON.stringify({ chain, account }),
+  })
 }
 
 export interface ExportedSeed {

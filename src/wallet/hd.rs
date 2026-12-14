@@ -1,18 +1,22 @@
-//! Seed-phrase wallets: BIP-39 mnemonics and BIP-32 derivation of EVM accounts.
+//! Seed-phrase wallets: BIP-39 mnemonics, and the accounts derived from them.
 //!
 //! A seed is a BIP-39 mnemonic (English word list) and an optional passphrase. Its
-//! accounts are derived along BIP-32 paths, by default the BIP-44 Ethereum path
-//! `m/44'/60'/0'/0/{index}` that MetaMask, Ledger (legacy) and most wallets use.
+//! secp256k1 accounts (EVM, Bitcoin, XRP Ledger) are derived along BIP-32 paths,
+//! for EVM by default the BIP-44 path `m/44'/60'/0'/0/{index}` that MetaMask,
+//! Ledger (legacy) and most wallets use. Its ed25519 accounts (Solana, Stellar)
+//! are derived along SLIP-10 paths, which are hardened at every step. Each
+//! chain's default path is [`Chain::default_path`](super::chain::Chain::default_path).
 //!
 //! The mnemonic, the passphrase and the 64-byte seed are secrets: they are zeroed
 //! when dropped, and no error message here repeats any of them.
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Result};
-use bip32::{DerivationPath, XPrv};
+use bip32::{DerivationPath, Prefix, XPrv};
 use bip39::{Language, Mnemonic};
 use zeroize::Zeroizing;
 
+use super::chain::{Chain, Curve, WalletKey};
 use super::evm::EvmKey;
 
 /// Word counts a mnemonic may have.
@@ -116,6 +120,117 @@ impl Seed {
         let seed = self.seed();
         paths.iter().map(|p| derive_from_seed(&*seed, p)).collect()
     }
+
+    /// Accounts on any chains, computing the seed only once: BIP-32 for
+    /// secp256k1 chains, SLIP-10 for ed25519 ones.
+    pub fn derive_keys(&self, wanted: &[(Chain, DerivationPath)]) -> Result<Vec<WalletKey>> {
+        let seed = self.seed();
+        wanted
+            .iter()
+            .map(|(chain, path)| derive_key_from_seed(&*seed, chain.curve(), path))
+            .collect()
+    }
+}
+
+/// An account's extended public key: what a watch-only wallet needs to see every
+/// address of the account, and nothing that can spend.
+pub struct AccountXpub {
+    /// The account path, e.g. `m/84'/0'/0'`.
+    pub path: String,
+    /// The SLIP-132 form wallets for the chain expect: `zpub` for BIP-84 Bitcoin,
+    /// `vpub` for testnet, `xpub` otherwise.
+    pub extended_key: String,
+    /// The same key with the generic `xpub` / `tpub` version.
+    pub xpub: String,
+    /// The master key's fingerprint, for descriptors and hardware wallets.
+    pub fingerprint: [u8; 4],
+}
+
+/// SLIP-132 `vpub`: BIP-84 on testnet.
+const VPUB: Prefix = Prefix::from_parts_unchecked("vpub", 0x045f_1cf6);
+
+/// The account path and SLIP-132 version of `chain`'s account `account`. `None`
+/// for ed25519 chains: SLIP-10 ed25519 has no public derivation, so no xpub.
+pub fn account_path(chain: Chain, account: u32) -> Option<(String, Prefix, Prefix)> {
+    Some(match chain {
+        Chain::Evm => (format!("m/44'/60'/{account}'"), Prefix::XPUB, Prefix::XPUB),
+        Chain::Bitcoin => (format!("m/84'/0'/{account}'"), Prefix::ZPUB, Prefix::XPUB),
+        Chain::BitcoinTestnet => (format!("m/84'/1'/{account}'"), VPUB, Prefix::TPUB),
+        Chain::Xrpl => (format!("m/44'/144'/{account}'"), Prefix::XPUB, Prefix::XPUB),
+        Chain::Solana | Chain::Stellar => return None,
+    })
+}
+
+impl Seed {
+    /// The extended public key of `chain`'s account `account` (BIP-32 chains only).
+    pub fn account_xpub(&self, chain: Chain, account: u32) -> Result<AccountXpub> {
+        let Some((path, slip132, generic)) = account_path(chain, account) else {
+            bail!("{chain} keys are ed25519 (SLIP-10), which has no extended public keys");
+        };
+        if account > MAX_INDEX {
+            bail!("account must be below 2^31");
+        }
+        let seed = self.seed();
+        let master = XPrv::new(&seed[..]).map_err(|_| anyhow!("key derivation failed"))?;
+        let fingerprint = master.public_key().fingerprint();
+        let xpub = xprv_from_seed(&*seed, &parse_path(&path)?)?.public_key();
+        Ok(AccountXpub {
+            extended_key: xpub.to_string(slip132),
+            xpub: xpub.to_string(generic),
+            path,
+            fingerprint,
+        })
+    }
+}
+
+/// Parse a path for `chain`: SLIP-10 ed25519 derivation has only hardened steps.
+pub fn parse_path_for(chain: Chain, s: &str) -> Result<DerivationPath> {
+    let path = parse_path(s)?;
+    if chain.curve() == Curve::Ed25519 && path.iter().any(|c| !c.is_hardened()) {
+        bail!(
+            "{chain} accounts derive along hardened steps only, such as {}",
+            chain.default_path(0)
+        );
+    }
+    Ok(path)
+}
+
+fn derive_key_from_seed(seed: &[u8], curve: Curve, path: &DerivationPath) -> Result<WalletKey> {
+    match curve {
+        Curve::Secp256k1 => Ok(WalletKey::Secp256k1(derive_from_seed(seed, path)?)),
+        Curve::Ed25519 => {
+            let k = slip10_ed25519(seed, path)?;
+            WalletKey::from_secret(Curve::Ed25519, &*k)
+        }
+    }
+}
+
+/// SLIP-10 ed25519 derivation: the 32-byte private key at `path` (every step
+/// hardened).
+fn slip10_ed25519(seed: &[u8], path: &DerivationPath) -> Result<Zeroizing<[u8; 32]>> {
+    use hmac::{Hmac, Mac};
+    type HmacSha512 = Hmac<sha2::Sha512>;
+    let split = |i: &[u8]| -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let mut k = Zeroizing::new([0u8; 32]);
+        let mut c = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&i[..32]);
+        c.copy_from_slice(&i[32..]);
+        (k, c)
+    };
+    let mut mac = HmacSha512::new_from_slice(b"ed25519 seed").expect("any key length");
+    mac.update(seed);
+    let (mut key, mut chain) = split(&mac.finalize().into_bytes());
+    for step in path.iter() {
+        if !step.is_hardened() {
+            bail!("ed25519 derivation steps must all be hardened");
+        }
+        let mut mac = HmacSha512::new_from_slice(&*chain).expect("any key length");
+        mac.update(&[0]);
+        mac.update(&*key);
+        mac.update(&(step.index() | 0x8000_0000).to_be_bytes());
+        (key, chain) = split(&mac.finalize().into_bytes());
+    }
+    Ok(key)
 }
 
 /// Parse a BIP-32 path such as `m/44'/60'/0'/0/3` (`h` or `H` also mark a hardened
@@ -146,7 +261,6 @@ fn derive_from_seed(seed: &[u8], path: &DerivationPath) -> Result<EvmKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bip32::Prefix;
 
     fn hex(s: &str) -> Vec<u8> {
         super::super::evm::hex_decode(s).unwrap()
@@ -246,6 +360,90 @@ mod tests {
         )
         .unwrap();
         assert_ne!(with.derive(&paths[0]).unwrap().address(), keys[0].address());
+    }
+
+    /// SLIP-10 test vector 1 for ed25519.
+    #[test]
+    fn slip10_ed25519_reference_vector() {
+        let seed = hex("000102030405060708090a0b0c0d0e0f");
+        for (path, want) in [
+            (
+                "m/0'",
+                "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3",
+            ),
+            (
+                "m/0'/1'",
+                "b1d0bad404bf35da785a64ca1ac54b2617211d2777696fbffaf208f746ae84f2",
+            ),
+            (
+                "m/0'/1'/2'",
+                "92a5b23c0b8a99e37d07df3fb9966917f5d06e02ddbd909c7e184371463e9fc9",
+            ),
+            (
+                "m/0'/1'/2'/2'/1000000000'",
+                "8f94d394a8e8fd6b1bc2f3f49f5c47e385281d5c17e65324b0f62483e37e8793",
+            ),
+        ] {
+            let k = slip10_ed25519(&seed, &parse_path(path).unwrap()).unwrap();
+            assert_eq!(super::super::evm::hex_encode(&*k), want, "{path}");
+        }
+        assert!(slip10_ed25519(&seed, &parse_path("m/0'/1").unwrap()).is_err());
+        assert!(parse_path_for(Chain::Solana, "m/44'/501'/0'/0").is_err());
+        assert!(parse_path_for(Chain::Xrpl, "m/44'/144'/0'/0/0").is_ok());
+    }
+
+    /// The SEP-5 vector (Stellar) and the Phantom path (Solana) from one seed.
+    #[test]
+    fn ed25519_chains_on_their_default_paths() {
+        let s = Seed::import(
+            "illness spike retreat truth genius clock brain pass fit cave bargain toe",
+            "",
+        )
+        .unwrap();
+        let keys = s
+            .derive_keys(&[
+                (
+                    Chain::Stellar,
+                    parse_path(&Chain::Stellar.default_path(0)).unwrap(),
+                ),
+                (
+                    Chain::Stellar,
+                    parse_path(&Chain::Stellar.default_path(1)).unwrap(),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(
+            keys[0].address(Chain::Stellar).unwrap(),
+            "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6"
+        );
+        assert_eq!(
+            keys[1].address(Chain::Stellar).unwrap(),
+            "GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX"
+        );
+    }
+
+    /// The BIP-84 test vector: the account zpub of "abandon … about".
+    #[test]
+    fn account_xpubs() {
+        let s = Seed::import(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "",
+        )
+        .unwrap();
+        let x = s.account_xpub(Chain::Bitcoin, 0).unwrap();
+        assert_eq!(x.path, "m/84'/0'/0'");
+        assert_eq!(
+            x.extended_key,
+            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
+        );
+        assert!(x.xpub.starts_with("xpub"));
+        assert_eq!(super::super::evm::hex_encode(&x.fingerprint), "73c5da0a");
+        assert!(s
+            .account_xpub(Chain::BitcoinTestnet, 0)
+            .unwrap()
+            .extended_key
+            .starts_with("vpub"));
+        assert!(s.account_xpub(Chain::Solana, 0).is_err());
     }
 
     #[test]

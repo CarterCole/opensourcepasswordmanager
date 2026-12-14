@@ -51,6 +51,12 @@ zeroize = "1"
 # Seed-phrase wallets: BIP-39 mnemonics, BIP-32 derivation (over the same k256)
 bip39 = { version = "3", default-features = false, features = ["std", "zeroize"] }
 bip32 = { version = "0.5", default-features = false, features = ["secp256k1", "std"] }
+# Other chains: ed25519 (Solana, Stellar), Base58 (Solana, Bitcoin WIF, XRP),
+# Bech32 (Bitcoin segwit addresses), RIPEMD-160 (Bitcoin and XRP key hashes)
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "rand_core"] }
+bs58 = { version = "0.5", features = ["check"] }
+bech32 = "0.11"
+ripemd = "0.1"
 
 # JWT
 jsonwebtoken = "9"
