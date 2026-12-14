@@ -8,6 +8,11 @@
 //! | `solana`          | ed25519   | Base58 public key           | `m/44'/501'/{i}'/0'`     |
 //! | `stellar`         | ed25519   | StrKey `G…`                 | `m/44'/148'/{i}'`        |
 //! | `xrpl`            | secp256k1 | classic `r…`                | `m/44'/144'/0'/0/{i}`    |
+//! | `lightning`       | (NWC)     | NWC client public key (hex) | none                     |
+//!
+//! A `lightning` wallet holds no chain key: it is a Nostr Wallet Connect
+//! connection to a Lightning wallet the owner runs elsewhere (see
+//! [`super::nwc`]), and pays invoices through it.
 //!
 //! secp256k1 accounts derive along BIP-32; ed25519 accounts along SLIP-10, whose
 //! paths are hardened at every step. The default paths are the ones Phantom
@@ -29,6 +34,8 @@ pub enum Chain {
     Solana,
     Stellar,
     Xrpl,
+    /// Lightning, through a Nostr Wallet Connect connection.
+    Lightning,
 }
 
 /// The two curves wallet keys are on.
@@ -39,7 +46,19 @@ pub enum Curve {
 }
 
 impl Chain {
-    pub const ALL: [Chain; 6] = [
+    pub const ALL: [Chain; 7] = [
+        Chain::Evm,
+        Chain::Bitcoin,
+        Chain::BitcoinTestnet,
+        Chain::Solana,
+        Chain::Stellar,
+        Chain::Xrpl,
+        Chain::Lightning,
+    ];
+
+    /// The chains whose wallets hold a private key (all but Lightning), which can
+    /// be seed accounts.
+    pub const KEYED: [Chain; 6] = [
         Chain::Evm,
         Chain::Bitcoin,
         Chain::BitcoinTestnet,
@@ -47,6 +66,12 @@ impl Chain {
         Chain::Stellar,
         Chain::Xrpl,
     ];
+
+    /// Whether wallets on this chain hold a private key (and so can be imported,
+    /// generated, derived from a seed and exported as a key).
+    pub fn has_key(self) -> bool {
+        self != Chain::Lightning
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -56,6 +81,7 @@ impl Chain {
             Chain::Solana => "solana",
             Chain::Stellar => "stellar",
             Chain::Xrpl => "xrpl",
+            Chain::Lightning => "lightning",
         }
     }
 
@@ -86,10 +112,12 @@ impl Chain {
             Chain::Solana => "lamport",
             Chain::Stellar => "stroop",
             Chain::Xrpl => "drop",
+            Chain::Lightning => "msat",
         }
     }
 
-    /// The seed path of account `index` that common wallets for this chain use.
+    /// The seed path of account `index` that common wallets for this chain use
+    /// (empty for Lightning, which has no seed accounts).
     pub fn default_path(self, index: u32) -> String {
         match self {
             Chain::Evm => format!("m/44'/60'/0'/0/{index}"),
@@ -98,6 +126,7 @@ impl Chain {
             Chain::Solana => format!("m/44'/501'/{index}'/0'"),
             Chain::Stellar => format!("m/44'/148'/{index}'"),
             Chain::Xrpl => format!("m/44'/144'/0'/0/{index}"),
+            Chain::Lightning => String::new(),
         }
     }
 
@@ -110,6 +139,7 @@ impl Chain {
             Chain::Solana => ("m/44'/501'/", "'/0'"),
             Chain::Stellar => ("m/44'/148'/", "'"),
             Chain::Xrpl => ("m/44'/144'/0'/0/", ""),
+            Chain::Lightning => return None,
         };
         let n = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
         // Only digits: "1'/0'" must not read as index 1 on a shorter path.
@@ -120,7 +150,8 @@ impl Chain {
     }
 
     /// Check an address on this chain and give its canonical form, the one stored
-    /// and compared (EIP-55 for EVM, lower case for Bech32).
+    /// and compared (EIP-55 for EVM, lower case for Bech32). On Lightning an
+    /// address is a payee: a node's 33-byte public key, in hex.
     pub fn normalize_address(self, s: &str) -> Result<String> {
         let s = s.trim();
         match self {
@@ -130,6 +161,18 @@ impl Chain {
             Chain::Solana => Ok(sol::Pubkey::parse(s)?.to_string()),
             Chain::Stellar => Ok(xlm::account_id(&xlm::parse_account(s)?)),
             Chain::Xrpl => Ok(xrp::encode_account(&xrp::parse_account(s)?)),
+            Chain::Lightning => {
+                let h = s.to_ascii_lowercase();
+                let ok = h.len() == 66
+                    && (h.starts_with("02") || h.starts_with("03"))
+                    && h.bytes().all(|b| b.is_ascii_hexdigit());
+                if !ok {
+                    bail!(
+                        "a Lightning payee is a node's public key: 66 hex digits starting 02 or 03"
+                    );
+                }
+                Ok(h)
+            }
         }
     }
 }
@@ -154,6 +197,8 @@ pub fn hash160(data: &[u8]) -> [u8; 20] {
     use ripemd::Ripemd160;
     Ripemd160::digest(sha256(data)).into()
 }
+
+const NO_KEY: &str = "a Lightning wallet is a Nostr Wallet Connect connection, not a key";
 
 /// A wallet's private key, on either curve. Held only while signing or exporting,
 /// and zeroed on drop.
@@ -237,6 +282,7 @@ impl WalletKey {
             Chain::Solana => sol::Pubkey(self.ed25519()?.verifying_key().to_bytes()).to_string(),
             Chain::Stellar => xlm::account_id(&self.ed25519()?.verifying_key().to_bytes()),
             Chain::Xrpl => xrp::encode_account(&hash160(&self.compressed_pubkey()?)),
+            Chain::Lightning => bail!(NO_KEY),
         })
     }
 
@@ -265,6 +311,7 @@ impl WalletKey {
             h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
         };
         match chain {
+            Chain::Lightning => bail!(NO_KEY),
             Chain::Evm => Ok(WalletKey::Secp256k1(EvmKey::from_hex(s)?)),
             Chain::Bitcoin | Chain::BitcoinTestnet => {
                 if is_hex(s) {
@@ -334,6 +381,7 @@ impl WalletKey {
             }
             Chain::Stellar => xlm::encode_secret_seed(&secret),
             Chain::Xrpl => hex_encode(&secret).to_uppercase(),
+            Chain::Lightning => bail!(NO_KEY),
         }))
     }
 }
@@ -346,6 +394,9 @@ mod tests {
     fn chain_names_round_trip() {
         for c in Chain::ALL {
             assert_eq!(Chain::parse(c.as_str()).unwrap(), c);
+        }
+        assert_eq!(Chain::Lightning.default_index(""), None);
+        for c in Chain::KEYED {
             assert_eq!(c.default_index(&c.default_path(7)), Some(7));
             assert_eq!(c.default_index(&c.default_path(0)), Some(0));
         }
@@ -369,7 +420,7 @@ mod tests {
 
     #[test]
     fn exports_import_back() {
-        for c in Chain::ALL {
+        for c in Chain::KEYED {
             let k = WalletKey::generate(c.curve());
             let again = WalletKey::import(c, &k.export(c).unwrap()).unwrap();
             assert_eq!(k.address(c).unwrap(), again.address(c).unwrap(), "{c}");

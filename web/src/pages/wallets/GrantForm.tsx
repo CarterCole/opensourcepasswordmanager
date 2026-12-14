@@ -142,7 +142,8 @@ export function GrantForm({
 }) {
   const native = chain !== 'evm'
   const info = walletChain(chain)
-  const [networks, setNetworks] = useState<string[]>(['public'])
+  const lightning = chain === 'lightning'
+  const [networks, setNetworks] = useState<string[]>([lightning ? 'bitcoin' : 'public'])
   const [subject, setSubject] = useState('')
   const [device, setDevice] = useState('')
   const [instance, setInstance] = useState('')
@@ -177,7 +178,7 @@ export function GrantForm({
   const build = (): CreateGrant => {
     if (!subject.trim().startsWith('did:')) throw new Error('Agent identity must be a DID, like did:kith:…')
     if (native) {
-      if (chain === 'stellar' && networks.length === 0) throw new Error('Choose at least one Stellar network')
+      if ((chain === 'stellar' || lightning) && networks.length === 0) throw new Error('Choose at least one network')
       const days = LIFETIMES.find((l) => l.value === lifetime)?.days ?? null
       return {
         delegate: {
@@ -187,7 +188,7 @@ export function GrantForm({
           require_agent: requireAgent,
         },
         limits: {
-          ...(chain === 'stellar' ? { networks } : {}),
+          ...(chain === 'stellar' || lightning ? { networks } : {}),
           to: recipients(to, 'Recipients', false),
           max_per_tx: parseUnits(maxPerTx, info.decimals),
           max_per_day: maxPerDay.trim() ? parseUnits(maxPerDay, info.decimals) : null,
@@ -338,9 +339,9 @@ export function GrantForm({
         {native && (
           <fieldset className="space-y-3">
             <legend className="text-xs font-medium text-txt uppercase tracking-widest mb-2">{info.name}</legend>
-            {chain === 'stellar' && (
+            {(chain === 'stellar' || lightning) && (
               <div className="flex gap-4 text-xs text-txt">
-                {['public', 'testnet'].map((n) => (
+                {(lightning ? ['bitcoin', 'testnet', 'signet', 'regtest'] : ['public', 'testnet']).map((n) => (
                   <label key={n} className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
@@ -349,21 +350,23 @@ export function GrantForm({
                         setNetworks((ns) => (e.target.checked ? [...ns, n] : ns.filter((x) => x !== n)))
                       }
                     />
-                    {n === 'public' ? 'Public network' : 'Testnet'}
+                    {n === 'public' ? 'Public network' : n === 'bitcoin' ? 'Mainnet' : n[0].toUpperCase() + n.slice(1)}
                   </label>
                 ))}
               </div>
             )}
             <RecipientsField
-              label="Recipients"
+              label={lightning ? 'Payees' : 'Recipients'}
               value={to}
               onChange={setTo}
-              anyLabel="Any address"
-              placeholder="Addresses, one per line"
+              anyLabel={lightning ? 'Any payee' : 'Any address'}
+              placeholder={lightning ? 'Payee node public keys (66 hex digits), one per line' : 'Addresses, one per line'}
             />
             <div className="grid grid-cols-2 gap-4">
               <label className="block">
-                <span className="block text-xs text-muted mb-1.5">Max per transaction, fee included ({info.coin})</span>
+                <span className="block text-xs text-muted mb-1.5">
+                  {lightning ? `Max per payment (${info.coin})` : `Max per transaction, fee included (${info.coin})`}
+                </span>
                 <input value={maxPerTx} onChange={(e) => setMaxPerTx(e.target.value)} inputMode="decimal" className={INPUT} />
               </label>
               <label className="block">
@@ -377,10 +380,19 @@ export function GrantForm({
                 />
               </label>
             </div>
+            {lightning ? (
+              <p className="text-xs text-muted">
+                The agent asks secretd to pay invoices; secretd checks the invoice against these limits and pays through
+                the wallet's connection. Routing fees are counted toward the daily cap once paid, but not capped per
+                payment: set a budget on the connection in your Lightning wallet as well. Amounts are in sats, to the
+                millisat.
+              </p>
+            ) : (
             <p className="text-xs text-muted">
               Only {info.coin} transfers are signed. {chain.startsWith('bitcoin') ? 'Change back to the wallet is not counted. ' : ''}
               Amounts have {info.decimals} decimals.
             </p>
+            )}
             {info.messages && (
               <Check
                 checked={messageSigning}

@@ -93,6 +93,15 @@ These are documented so operators can make informed decisions:
   less outputs, and BIP-143 signatures commit to each input's amount, so a misstated
   amount gives an invalid transaction rather than a larger fee. A Solana "message" must
   be text that cannot parse as a transaction; XRP Ledger message signing is not offered.
+- **Lightning payments go through someone else's wallet.** A `lightning` wallet is a
+  Nostr Wallet Connect connection: secretd checks each invoice (payee, network,
+  amount, expiry, BOLT 11 signature) against the grant before asking the wallet to
+  pay, but the wallet service and its relay see the payment, and NWC gives no way to
+  cap routing fees. Fees count toward a grant's 24-hour cap once paid, not per
+  payment, so set a budget on the connection in the Lightning wallet as well. A
+  payment with no answer in time (`SECRETD_NWC_TIMEOUT_SECS`) is counted as paid; one
+  the wallet refused is not. Anyone holding the exported URI can spend up to that
+  connection's budget.
 - **Wallet grants decode ERC-20 calls only.** Transfers and approvals on tokens listed
   in a grant's `tokens` are capped per token, and recognized ERC-20 calls on other
   contracts are refused. Other contract calls (`allow_contract_calls`, off by default)

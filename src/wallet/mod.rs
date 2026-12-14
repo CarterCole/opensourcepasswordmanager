@@ -13,12 +13,15 @@
 //!
 //! A wallet's key is sealed under the KEK at rest. It is opened only to sign, after
 //! the grant's limits have been checked, and is never returned to a delegate.
+pub mod bolt11;
 pub mod btc;
 pub mod chain;
 pub mod erc20;
 pub mod evm;
 pub mod hd;
 pub mod native;
+pub mod nostr;
+pub mod nwc;
 pub mod policy;
 pub mod sol;
 pub mod xlm;
@@ -34,6 +37,10 @@ use uuid::Uuid;
 
 /// The name of the EVM chain (see [`Chain`] for all of them).
 pub const CHAIN_EVM: &str = "evm";
+
+/// The Bitcoin networks a Lightning invoice can be for (BOLT 11 prefixes `lnbc`,
+/// `lntb`, `lntbs`, `lnbcrt`).
+pub const LIGHTNING_NETWORKS: [&str; 4] = ["bitcoin", "regtest", "signet", "testnet"];
 
 /// What a wallet's sealed key is bound to: the organization, the wallet's row and
 /// its address. A sealed key copied into another wallet's row, or a wallet row moved
@@ -133,6 +140,41 @@ pub fn open_wallet_key(
         bail!("the sealed key does not belong to this wallet");
     }
     Ok(key)
+}
+
+/// Seal a Lightning wallet's Nostr Wallet Connect URI, bound to its record. The
+/// wallet's address is the connection's client public key.
+pub fn seal_nwc(
+    crypto: &CryptoEngine,
+    org_id: Uuid,
+    wallet_id: Uuid,
+    conn: &nwc::Connection,
+) -> Result<Vec<u8>> {
+    crypto.seal_bound(
+        conn.to_uri().as_bytes(),
+        &wallet_key_context(org_id, wallet_id, Chain::Lightning, &conn.client_pubkey())?,
+    )
+}
+
+/// Open a Lightning wallet's sealed connection. It must have been sealed for
+/// this organization, wallet and address, and its client key must still be the
+/// address.
+pub fn open_nwc(
+    crypto: &CryptoEngine,
+    sealed: &[u8],
+    org_id: Uuid,
+    wallet_id: Uuid,
+    address: &str,
+) -> Result<nwc::Connection> {
+    let uri = zeroize::Zeroizing::new(String::from_utf8(crypto.open_bound(
+        sealed,
+        &wallet_key_context(org_id, wallet_id, Chain::Lightning, address)?,
+    )?)?);
+    let conn = nwc::Connection::parse(&uri)?;
+    if conn.client_pubkey() != address {
+        bail!("the sealed connection does not belong to this wallet");
+    }
+    Ok(conn)
 }
 
 /// Associated data for one sealed part of a seed (`mnemonic` or `passphrase`):

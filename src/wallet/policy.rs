@@ -514,14 +514,16 @@ impl<'de> Deserialize<'de> for AddressList {
 /// Most addresses one grant's `to` may list.
 pub const MAX_RECIPIENTS: usize = 256;
 
-/// What a grant allows on Bitcoin, Solana, Stellar or the XRP Ledger. Amounts are
-/// in the chain's smallest unit: sat, lamport, stroop or drop.
+/// What a grant allows on Bitcoin, Solana, Stellar, the XRP Ledger or Lightning.
+/// Amounts are in the chain's smallest unit: sat, lamport, stroop, drop or msat.
+/// On Lightning `to` lists payee node keys.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLimits {
-    /// Stellar only, and required there: the networks it may sign for, `public`
-    /// and/or `testnet`. (A Bitcoin wallet is on one network; Solana and XRP
-    /// transactions do not name one.)
+    /// Stellar: required, the networks it may sign for, `public` and/or
+    /// `testnet`. Lightning: the Bitcoin networks invoices may be for (`bitcoin`,
+    /// `testnet`, `signet`, `regtest`), `["bitcoin"]` when left out. (A Bitcoin
+    /// wallet is on one network; Solana and XRP transactions do not name one.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<String>,
     /// Recipients: a list of addresses, or `"*"` for any. Bitcoin change (an
@@ -556,7 +558,25 @@ impl NativeLimits {
     /// Check the limits for a wallet on `chain`, and put its addresses in
     /// canonical form.
     pub fn validate(&mut self, chain: Chain) -> Result<()> {
-        if chain == Chain::Stellar {
+        if chain == Chain::Lightning {
+            // Which Bitcoin network an invoice is for; mainnet unless named.
+            if self.networks.is_empty() {
+                self.networks.push("bitcoin".into());
+            }
+            for n in &self.networks {
+                if !super::LIGHTNING_NETWORKS.contains(&n.as_str()) {
+                    bail!(
+                        "a Lightning network is one of {}",
+                        super::LIGHTNING_NETWORKS.join(", ")
+                    );
+                }
+            }
+            self.networks.sort();
+            self.networks.dedup();
+            if self.allow_message_signing {
+                bail!("a Lightning wallet does not sign messages: allow_message_signing must be false");
+            }
+        } else if chain == Chain::Stellar {
             if self.networks.is_empty() {
                 bail!(r#"networks must name the Stellar networks it covers: "public", "testnet""#);
             }
@@ -566,7 +586,7 @@ impl NativeLimits {
             self.networks.sort();
             self.networks.dedup();
         } else if !self.networks.is_empty() {
-            bail!("networks is only for Stellar wallets");
+            bail!("networks is only for Stellar and Lightning wallets");
         }
         if let AddressList::Only(list) = &mut self.to {
             if list.is_empty() {
