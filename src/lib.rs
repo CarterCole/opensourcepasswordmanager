@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod core;
 pub mod db;
+pub mod passwords;
 pub mod sync;
 pub mod ui;
 pub mod wallet;

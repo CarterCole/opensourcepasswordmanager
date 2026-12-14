@@ -34,6 +34,9 @@ you control.
   Bitcoin, Solana, Stellar and XRP Ledger wallets whose keys stay sealed in secretd,
   which signs for a Kith agent identity within the limits of a revocable grant. The
   agent never gets the key. One seed phrase derives accounts on every chain.
+- **[Passwords from other managers](#passwords-from-google-apple-and-vaultwarden)** —
+  ongoing sync from Vaultwarden (or Bitwarden) accounts, and re-runnable imports of
+  Google Password Manager, Apple Passwords, Bitwarden and Credential Exchange exports.
 - **Web UI** — a small React dashboard for browsing and editing secrets, managing API
   keys, and managing wallets, seed phrases and agent grants.
 
@@ -475,6 +478,45 @@ vault kv get secret/myapp/db
 ```bash
 AWS_ENDPOINT_URL=http://localhost:8200 \
   aws secretsmanager get-secret-value --secret-id myapp/db
+```
+
+## Passwords from Google, Apple and Vaultwarden
+
+Website logins land in the `secret` mount, one secret per site and username, at
+`<folder>/<site>/<username>` (folder `logins` by default), e.g.
+`logins/github.com/carter` holding `title`, `url`, `username`, `password`, `notes`,
+`totp` and `source`. A login for the same site and username is the same secret
+whichever manager it came from, so bringing in several managers makes no duplicates.
+The web UI's **Passwords** page does all of this; the API is below (owner or admin).
+
+**Vaultwarden (and Bitwarden) sync.** These have an API, so secretd keeps them in step:
+it signs in like a Bitwarden client, decrypts the vault with the master password
+(PBKDF2 or Argon2id accounts, personal and organization items, per-item keys) and
+writes each login, every `interval_minutes` (60 by default). Use the account's
+personal API key (Account settings → Security → Keys) when two-step login is on. The
+master password and key secret are sealed with the KEK. The sync is one way, into
+secretd; a login deleted from the account is removed here too, unless someone changed
+it here since (`"remove_missing": false` keeps everything).
+
+```bash
+curl -X POST $SECRETD/api/v1/passwords/sources -H "Authorization: Bearer $TOKEN" -d '{
+  "name": "Home", "server_url": "https://vault.example.com", "email": "me@example.com",
+  "master_password": "…", "client_id": "user.…", "client_secret": "…"}'
+# → {"source": {...}, "report": {"created": 412, ...}}    (the first sync runs at once)
+curl -X POST $SECRETD/api/v1/passwords/sources/$ID/sync -H "Authorization: Bearer $TOKEN"
+```
+
+**Google and Apple.** Neither offers an API for reading saved passwords (Apple's
+Credential Exchange works only between apps on the device), so they come in as an export
+file: Google Password Manager → Settings → Export passwords, or the Passwords app on a Mac
+→ File → Export All Passwords to File. Import a fresh export whenever you like: changed
+logins get a new version, unchanged ones are left alone. `dry_run` previews;
+`"on_existing": "keep"` never overwrites. Bitwarden/Vaultwarden CSV and unencrypted
+JSON exports and Credential Exchange Format JSON files work the same way.
+
+```bash
+jq -Rs '{content: ., source: "google"}' "Google Passwords.csv" |
+  curl -X POST $SECRETD/api/v1/passwords/import -H "Authorization: Bearer $TOKEN" -d @-
 ```
 
 ## Access policies
