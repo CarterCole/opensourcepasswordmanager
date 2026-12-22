@@ -150,6 +150,10 @@ pub struct OidcConfig {
     /// exactly the mapped roles, and users are created on first login.
     #[serde(default)]
     pub role_map: Vec<(String, String)>,
+    /// Slug of the organization new users are created in. Unset: the oldest one.
+    /// Existing users always sign in to the organization they belong to.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 /// What the audit log records about secret access beyond successes. Both default on:
@@ -286,6 +290,7 @@ fn kith_from_env(rp_origin: Option<&str>) -> Result<Option<OidcConfig>> {
             .map(|m| parse_role_map(&m))
             .transpose()?
             .unwrap_or_default(),
+        org: var("SECRETD_KITH_ORG"),
     }))
 }
 

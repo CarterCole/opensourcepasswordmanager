@@ -349,10 +349,26 @@ async fn resolve_user(
     if !p.config().auto_provision && !gated {
         return Err(Resolve::Refused("no_account"));
     }
-    let org_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
-            .fetch_one(pool)
-            .await?;
+    let org_id: Uuid = match p.config().org.as_deref() {
+        Some(slug) => {
+            match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+                .bind(slug)
+                .fetch_optional(pool)
+                .await?
+            {
+                Some(id) => id,
+                None => {
+                    tracing::error!("SECRETD_KITH_ORG {slug:?} matches no organization");
+                    return Err(Resolve::Refused("no_account"));
+                }
+            }
+        }
+        None => {
+            sqlx::query_scalar("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
+                .fetch_one(pool)
+                .await?
+        }
+    };
     let row = sqlx::query(
         "INSERT INTO users (org_id, email, display_name) VALUES ($1, $2, $3) RETURNING id",
     )

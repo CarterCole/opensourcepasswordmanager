@@ -140,6 +140,7 @@ export SECRETD_RP_ORIGIN="https://secretd.example.com"   # redirect URI = <origi
 # export SECRETD_KITH_ACR_VALUES=urn:kith:acr:aal2   # demand a strong login (enforced, see below)
 # export SECRETD_KITH_AUTO_PROVISION=true      # create users on first login (default: off)
 # export SECRETD_KITH_ROLE_MAP=god=owner       # let the hub's roles decide (see below)
+# export SECRETD_KITH_ORG=acme                 # slug of the org new users join (default: the oldest)
 ```
 
 The login page then shows **Sign in with Kith**. Who gets in:
@@ -151,7 +152,9 @@ The login page then shows **Sign in with Kith**. Who gets in:
   user links the identity to them. An unverified email never matches.
 - With no matching user, the login is refused, unless `SECRETD_KITH_AUTO_PROVISION` is
   on. Then a user with no roles is created, again only from a verified email, who can
-  reach only their own personal scope until given a role or a folder grant.
+  reach only their own personal scope until given a role or a folder grant. New users
+  join the organization named by `SECRETD_KITH_ORG` (default: the oldest); existing users
+  always sign in to the one they belong to.
 - Deactivated users cannot sign in this way, and deactivating a user ends the sessions
   and tokens they already hold.
 

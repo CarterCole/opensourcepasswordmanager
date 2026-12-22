@@ -179,6 +179,7 @@ async fn app_with(
         auto_provision,
         acr_values: acr_values.map(Into::into),
         role_map,
+        org: None,
     };
     let mut auth = AuthManager::new();
     let oidc = Arc::new(OidcService::new(vec![oidc_cfg.clone()]).unwrap());
