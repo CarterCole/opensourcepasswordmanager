@@ -305,6 +305,9 @@ pub struct RegisterRequest {
     pub email: String,
     pub password: String,
     pub display_name: Option<String>,
+    /// Slug of the organization to bootstrap. Omitted: the oldest one.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -337,13 +340,30 @@ pub async fn register(
         Err(e) => return crate::api::internal_error(e),
     };
 
-    // Use the first org as default
-    let org_row = sqlx::query("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
-        .fetch_optional(&s.pool)
-        .await;
+    // The named organization, else the oldest one.
+    let org_row = match body.org.as_deref() {
+        Some(slug) => {
+            sqlx::query("SELECT id FROM organizations WHERE slug = $1")
+                .bind(slug)
+                .fetch_optional(&s.pool)
+                .await
+        }
+        None => {
+            sqlx::query("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
+                .fetch_optional(&s.pool)
+                .await
+        }
+    };
 
     let org_id: Uuid = match org_row {
         Ok(Some(r)) => r.get("id"),
+        Ok(None) if body.org.is_some() => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "no such organization"})),
+            )
+                .into_response()
+        }
         _ => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -364,8 +384,9 @@ pub async fn register(
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('secretd:first-user'))")
             .execute(&mut *tx)
             .await?;
-        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE org_id = $1")
-            .bind(org_id)
+        // Any user, in any organization, closes registration: an empty second
+        // organization must not be claimable by a stranger.
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&mut *tx)
             .await?;
         if user_count > 0 {

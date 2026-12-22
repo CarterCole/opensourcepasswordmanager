@@ -38,24 +38,46 @@ async fn holds_owner(pool: &sqlx::PgPool, user_id: Uuid) -> Result<bool, sqlx::E
     .await
 }
 
-/// The organization this API administers ("the first one", until multi-org lands).
-async fn first_org(pool: &sqlx::PgPool) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
+/// The caller's organization. Every action here is confined to it.
+fn caller_org(claims: &Claims) -> Option<Uuid> {
+    Uuid::parse_str(&claims.org).ok()
 }
 
-pub async fn list_users(State(s): State<NativeState>) -> impl IntoResponse {
+/// True if the user belongs to the organization.
+async fn in_org(pool: &sqlx::PgPool, user_id: Uuid, org_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND org_id = $2)")
+        .bind(user_id)
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+}
+
+fn not_found() -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "user not found"})),
+    )
+        .into_response()
+}
+
+pub async fn list_users(
+    State(s): State<NativeState>,
+    axum::Extension(claims): axum::Extension<Claims>,
+) -> impl IntoResponse {
+    let Some(org_id) = caller_org(&claims) else {
+        return internal("no org");
+    };
     let rows = sqlx::query(
         "SELECT u.id, u.email, u.display_name, u.is_active, u.last_login_at, u.created_at,
                 array_agg(r.name) FILTER (WHERE r.name IS NOT NULL) as roles
          FROM users u
          LEFT JOIN role_assignments ra ON ra.user_id = u.id AND ra.scope_type = 'org'
+                                      AND ra.scope_id = u.org_id
          LEFT JOIN roles r ON r.id = ra.role_id
+         WHERE u.org_id = $1
          GROUP BY u.id ORDER BY u.created_at",
     )
+    .bind(org_id)
     .fetch_all(&s.pool)
     .await;
 
@@ -81,6 +103,14 @@ pub async fn deactivate_user(
     axum::Extension(claims): axum::Extension<Claims>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
+    let Some(org_id) = caller_org(&claims) else {
+        return internal("no org");
+    };
+    match in_org(&s.pool, id, org_id).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(e) => return internal(e),
+    }
     match holds_owner(&s.pool, id).await {
         Ok(true) if !is_owner(&claims) => {
             return forbidden("only an owner can deactivate an owner")
@@ -88,8 +118,9 @@ pub async fn deactivate_user(
         Ok(_) => {}
         Err(e) => return internal(e),
     }
-    let result = sqlx::query("UPDATE users SET is_active = FALSE WHERE id = $1")
+    let result = sqlx::query("UPDATE users SET is_active = FALSE WHERE id = $1 AND org_id = $2")
         .bind(id)
+        .bind(org_id)
         .execute(&s.pool)
         .await;
 
@@ -97,7 +128,7 @@ pub async fn deactivate_user(
         Ok(r) if r.rows_affected() == 1 => {
             audit::record(
                 &s.pool,
-                Uuid::parse_str(&claims.org).ok(),
+                Some(org_id),
                 Actor::of(&claims),
                 "user.deactivate",
                 Target {
@@ -144,10 +175,14 @@ pub async fn assign_role(
         Err(e) => return crate::api::internal_error(e),
     };
 
-    // Scope to the first org for now
-    let Some(org_id) = first_org(&s.pool).await else {
+    let Some(org_id) = caller_org(&claims) else {
         return internal("no org");
     };
+    match in_org(&s.pool, user_id, org_id).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(e) => return internal(e),
+    }
 
     let result = sqlx::query(
         "INSERT INTO role_assignments (user_id, role_id, scope_type, scope_id)
@@ -192,9 +227,14 @@ pub async fn remove_role(
     if role_name == "owner" && !is_owner(&claims) {
         return forbidden("only an owner can remove the owner role");
     }
-    let Some(org_id) = first_org(&s.pool).await else {
+    let Some(org_id) = caller_org(&claims) else {
         return internal("no org");
     };
+    match in_org(&s.pool, user_id, org_id).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(e) => return internal(e),
+    }
     let result = sqlx::query(
         "DELETE FROM role_assignments ra USING roles r
          WHERE r.id = ra.role_id AND r.name = $2 AND r.is_builtin = TRUE

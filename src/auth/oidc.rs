@@ -782,6 +782,7 @@ mod tests {
             auto_provision: false,
             acr_values: Some("urn:kith:acr:aal2".into()),
             role_map: vec![],
+            org: None,
         }
     }
 

@@ -255,6 +255,51 @@ async fn administration_is_gated_and_recorded() {
     assert_eq!(unknown, passwordless);
     assert_eq!(unknown["error"], "invalid credentials");
 
+    // A second organization is out of reach: its users cannot be listed, given or
+    // stripped of roles, or deactivated by this organization's admin.
+    let other_org: Uuid = sqlx::query_scalar(
+        "INSERT INTO organizations (name, slug) VALUES ('other', $1) RETURNING id",
+    )
+    .bind(format!("second-{tag}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stranger_email = format!("stranger-{tag}@example.com");
+    let stranger: Uuid =
+        sqlx::query_scalar("INSERT INTO users (org_id, email) VALUES ($1, $2) RETURNING id")
+            .bind(other_org)
+            .bind(&stranger_email)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (s, _) = call(
+        &app,
+        "PUT",
+        &format!("/api/v1/users/{stranger}/roles/developer"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/users/{stranger}"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, body) = call(&app, "GET", "/api/v1/users", Some(&admin), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(&stranger_email), "{body}");
+    let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        .bind(stranger)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(active);
+
     // Registration stays closed once anyone exists.
     let (s, _) = call(
         &app,
